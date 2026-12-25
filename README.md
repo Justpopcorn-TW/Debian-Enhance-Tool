@@ -27,5 +27,5 @@ Fix yourself, AI can help you. It's appreciate to create a issue/PR too.
 Althought I battle-tested the script but you might need modify it to meet your needs.
 I cannot guarantee the script can work in any system.
 
-[!Security Disclamer]
-I cannot garentee that the code is secure enough in every environment, so it's better to double check **both** software and hardware environment (and IRL environment).
+> [!CAUTION]
+> I cannot garentee that the code is secure enough in every environment, so it's better to double check **both** software and hardware environment (and IRL environment).
