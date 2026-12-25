@@ -1,0 +1,65 @@
+.fido2-process-box {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 10px 14px;
+    spacing: 12px;
+}
+
+.fido2-process-icon {
+    icon-size: 32px;
+}
+
+.fido2-process-text-box {
+    spacing: 3px;
+}
+
+.fido2-process-name {
+    font-size: 0.95em;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+.fido2-process-cmd {
+    font-family: monospace;
+    font-size: 0.82em;
+    color: rgba(255, 255, 255, 0.72);
+}
+
+.fido2-process-chain {
+    font-size: 0.78em;
+    color: rgba(255, 255, 255, 0.56);
+}
+
+.fido2-wait-card-box {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    padding: 14px 16px;
+    spacing: 8px;
+    margin-top: 6px;
+}
+
+.fido2-wait-card-header {
+    spacing: 10px;
+}
+
+.fido2-wait-card-icon {
+    color: rgba(255, 255, 255, 0.92);
+}
+
+.fido2-wait-card-title {
+    font-size: 0.95em;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+.fido2-wait-card-hint {
+    font-size: 0.84em;
+    color: rgba(255, 255, 255, 0.72);
+    text-align: center;
+}
+
+.fido2-wait-card-notice {
+    color: #ffbe6f;
+}

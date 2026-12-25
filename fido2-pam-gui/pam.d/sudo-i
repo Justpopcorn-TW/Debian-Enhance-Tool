@@ -1,0 +1,10 @@
+#%PAM-1.0
+
+# Set up user limits from /etc/security/limits.conf.
+session    required   pam_limits.so
+
+auth    sufficient    pam_exec.so seteuid quiet quiet_log /usr/local/libexec/fido2-pam-gate
+
+@include common-auth
+@include common-account
+@include common-session

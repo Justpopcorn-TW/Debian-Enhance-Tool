@@ -1,0 +1,15 @@
+[Unit]
+Description=FIDO2 PC/SC to HID Bridge
+After=local-fs.target pcscd.socket pcscd.service
+Requires=pcscd.socket
+Wants=pcscd.service
+
+[Service]
+WorkingDirectory=/home/ilikepopcorn/文件/fidothing
+ExecStart=/home/ilikepopcorn/文件/fidothing/.venv/bin/fido2-hid-bridge
+Type=simple
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

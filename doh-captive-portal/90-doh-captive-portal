@@ -1,0 +1,71 @@
+#!/bin/bash
+set -u
+
+ACTION="${2:-}"
+RESOLV="/etc/resolv.conf"
+NM_RESOLV="/run/NetworkManager/resolv.conf"
+DOH_CONTENT=$'nameserver 127.0.2.1\noptions edns0\n'
+
+using_doh() {
+    grep -qE '^nameserver[[:space:]]+127\.0\.2\.1([[:space:]]|$)' "$RESOLV" 2>/dev/null
+}
+
+restore_doh() {
+    if ! using_doh; then
+        local tmp
+        tmp="$(mktemp /etc/resolv.conf.XXXXXX)" || return 1
+        printf '%s' "$DOH_CONTENT" > "$tmp"
+        chmod 644 "$tmp"
+        mv -f "$tmp" "$RESOLV"
+    fi
+    if [ "${1:-}" = "restart" ]; then
+        systemctl try-restart dnscrypt-proxy.service >/dev/null 2>&1 || true
+    fi
+}
+
+use_dhcp_dns() {
+    [ -s "$NM_RESOLV" ] && grep -qE '^nameserver[[:space:]]+' "$NM_RESOLV" || return 1
+    local was_doh=0
+    if using_doh; then
+        was_doh=1
+    fi
+    local tmp
+    tmp="$(mktemp /etc/resolv.conf.XXXXXX)" || return 1
+    cat "$NM_RESOLV" > "$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$RESOLV"
+    return $((1 - was_doh))
+}
+
+case "$ACTION" in
+    connectivity-change)
+        case "${CONNECTIVITY_STATE:-}" in
+            PORTAL|LIMITED)
+                if use_dhcp_dns && [ "$CONNECTIVITY_STATE" = "LIMITED" ]; then
+                    # Trigger one recheck after switching from NOT_READY DoH to DHCP DNS
+                    # so NetworkManager immediately transitions LIMITED -> PORTAL.
+                    systemd-run --no-block --collect /bin/sh -c 'sleep 1; exec nmcli networking connectivity check >/dev/null 2>&1' >/dev/null 2>&1 || true
+                fi
+                ;;
+            FULL)
+                if ! using_doh; then
+                    restore_doh restart
+                fi
+                ;;
+            NONE)
+                restore_doh
+                ;;
+        esac
+        ;;
+    dhcp4-change|dhcp6-change)
+        if ! using_doh; then
+            use_dhcp_dns || true
+        fi
+        ;;
+    down)
+        state="$(LC_ALL=C nmcli -t -f CONNECTIVITY general 2>/dev/null || true)"
+        if [ "$state" != "portal" ] && [ "$state" != "limited" ]; then
+            restore_doh
+        fi
+        ;;
+esac

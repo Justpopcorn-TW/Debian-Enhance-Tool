@@ -1,0 +1,10 @@
+#%PAM-1.0
+
+auth    sufficient    pam_exec.so seteuid quiet quiet_log /usr/local/libexec/fido2-pam-gate
+
+@include common-auth
+@include common-account
+@include common-password
+session       required   pam_env.so readenv=1 user_readenv=0
+session       required   pam_env.so readenv=1 envfile=/etc/default/locale user_readenv=0
+@include common-session-noninteractive

@@ -1,0 +1,17 @@
+{
+  "uuid": "fido2-login-prompt@ilikepopcorn.local",
+  "name": "FIDO2 Login & Unlock Password Switch",
+  "description": "Adds a web-style 'Use Linux password' link beneath the FIDO2 PIN field on the GDM login screen and GNOME lock screen.",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49"
+  ],
+  "session-modes": [
+    "user",
+    "unlock-dialog",
+    "gdm"
+  ],
+  "version": 1
+}

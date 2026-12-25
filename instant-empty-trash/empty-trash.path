@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch Trash folder and trigger instant cleanup
+
+[Path]
+DirectoryNotEmpty=%h/.local/share/Trash/files
+PathModified=%h/.local/share/Trash/files
+MakeDirectory=yes
+
+[Install]
+WantedBy=default.target

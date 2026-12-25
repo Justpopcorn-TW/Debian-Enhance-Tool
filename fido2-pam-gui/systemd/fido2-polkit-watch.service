@@ -1,0 +1,21 @@
+[Unit]
+Description=FIDO2 PAM Polkit D-Bus Context Watcher
+After=dbus.service polkit.service
+Wants=dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/fido2-polkit-watch
+RuntimeDirectory=fido2-pam-gate
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/run/fido2-pam-gate
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

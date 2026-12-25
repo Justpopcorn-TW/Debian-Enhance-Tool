@@ -1,0 +1,21 @@
+/*
+ * Polkit rule for Restart To (GRUB) GNOME Shell Extension
+ *
+ * Adapted from Polkit configuration guidance in "Restart To"
+ * (https://github.com/tiagoporsch/restartto) by Tiago Porsch.
+ * Modified by Justpopcorn-TW on 2026-12-16 to permit passwordless execution of
+ * grub-reboot and grub-editenv in addition to efibootmgr for members of sudo.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        subject.isInGroup("sudo")) {
+        var prog = action.lookup("program");
+        if (prog == "/usr/sbin/grub-reboot" ||
+            prog == "/usr/bin/grub-editenv" ||
+            prog == "/usr/bin/efibootmgr") {
+            return polkit.Result.YES;
+        }
+    }
+});

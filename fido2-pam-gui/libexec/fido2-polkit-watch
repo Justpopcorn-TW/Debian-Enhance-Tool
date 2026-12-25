@@ -1,0 +1,299 @@
+#!/usr/bin/python3 -sP
+"""Lightweight System D-Bus monitor tracking active Polkit authentication callers."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+from typing import Any, Optional
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from gi.repository import Gio, GLib  # noqa: E402
+from fido2_process_info import (  # noqa: E402
+    POLKIT_CONTEXT_PATH,
+    snapshot_process_for_context,
+)
+
+POLKIT_AUTHORITY_IFACE = "org.freedesktop.PolicyKit1.Authority"
+POLKIT_AGENT_IFACE = "org.freedesktop.PolicyKit1.AuthenticationAgent"
+MAX_ACTIVE_AGE_SECS = 180.0
+RECENT_CHECK_TTL_SECS = 15.0
+
+
+class PolkitDBusWatcher:
+    """Monitor Polkit Authority/Agent D-Bus traffic and persist active request metadata."""
+
+    def __init__(self, bus_address: Optional[str], output_path: str) -> None:
+        self.output_path = output_path
+        self.bus_address = bus_address or Gio.dbus_address_get_for_bus_sync(
+            Gio.BusType.SYSTEM, None
+        )
+        self.query_conn = Gio.DBusConnection.new_for_address_sync(
+            self.bus_address,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None,
+            None,
+        )
+        self.monitor_conn = Gio.DBusConnection.new_for_address_sync(
+            self.bus_address,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None,
+            None,
+        )
+        self.recent_checks: list[dict[str, Any]] = []
+        self.active_requests: dict[str, dict[str, Any]] = {}
+        self._loop = GLib.MainLoop()
+
+    def _get_bus_pid(self, bus_name: str) -> Optional[int]:
+        if not bus_name:
+            return None
+        try:
+            res = self.query_conn.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                GLib.Variant("(s)", (bus_name,)),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            return int(res.unpack()[0])
+        except Exception:
+            return None
+
+    def _write_state(self) -> None:
+        parent = os.path.dirname(self.output_path)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        payload = {
+            "updated_at": time.time(),
+            "requests": sorted(
+                self.active_requests.values(),
+                key=lambda item: float(item.get("ts") or 0.0),
+            ),
+        }
+        tmp_path = f"{self.output_path}.tmp.{os.getpid()}"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp_path, self.output_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    def _prune_stale(self) -> bool:
+        now = time.time()
+        self.recent_checks = [
+            item
+            for item in self.recent_checks
+            if now - float(item.get("ts") or 0.0) <= RECENT_CHECK_TTL_SECS
+        ]
+        stale_cookies = [
+            cookie
+            for cookie, req in self.active_requests.items()
+            if now - float(req.get("ts") or 0.0) > MAX_ACTIVE_AGE_SECS
+        ]
+        if stale_cookies:
+            for cookie in stale_cookies:
+                self.active_requests.pop(cookie, None)
+            self._write_state()
+        return GLib.SOURCE_CONTINUE
+
+    def _handle_check_auth(self, sender: str, args: tuple[Any, ...]) -> None:
+        if len(args) < 5:
+            return
+        subject, action_id, details, _flags, cancellation_id = args[:5]
+        pid: Optional[int] = None
+        if isinstance(subject, (tuple, list)) and len(subject) == 2:
+            kind, props = subject
+            if kind == "unix-process" and isinstance(props, dict) and "pid" in props:
+                pid = int(props["pid"])
+            elif kind == "system-bus-name" and isinstance(props, dict) and "name" in props:
+                pid = self._get_bus_pid(str(props["name"]))
+        if pid is None and sender:
+            pid = self._get_bus_pid(sender)
+
+        snap = snapshot_process_for_context(pid) if pid else {}
+        self.recent_checks.append(
+            {
+                "ts": time.time(),
+                "action_id": str(action_id),
+                "cancellation_id": str(cancellation_id),
+                "details": {str(k): str(v) for k, v in (details or {}).items()},
+                "snap": snap,
+            }
+        )
+        # Keep bounded history
+        if len(self.recent_checks) > 64:
+            self.recent_checks = self.recent_checks[-64:]
+
+    def _handle_begin_auth(self, args: tuple[Any, ...]) -> None:
+        if len(args) < 6:
+            return
+        action_id, message, icon_name, details, cookie, identities = args[:6]
+        action_str = str(action_id)
+        cookie_str = str(cookie)
+        details_dict = {str(k): str(v) for k, v in (details or {}).items()}
+
+        uids: list[int] = []
+        for ident in identities or []:
+            if isinstance(ident, (tuple, list)) and len(ident) == 2:
+                kind, props = ident
+                if kind == "unix-user" and isinstance(props, dict) and "uid" in props:
+                    uids.append(int(props["uid"]))
+
+        snap: dict[str, Any] = {}
+        caller_pid_raw = details_dict.get("polkit.caller-pid")
+        if caller_pid_raw and caller_pid_raw.isdigit():
+            snap = snapshot_process_for_context(int(caller_pid_raw))
+
+        now = time.time()
+        matched_idx: Optional[int] = None
+        if not snap:
+            for idx in range(len(self.recent_checks) - 1, -1, -1):
+                chk = self.recent_checks[idx]
+                if now - float(chk.get("ts") or 0.0) > RECENT_CHECK_TTL_SECS:
+                    continue
+                if chk.get("action_id") != action_str:
+                    continue
+                chk_snap = chk.get("snap") or {}
+                chk_uid = chk_snap.get("ruid")
+                if uids and chk_uid is not None and chk_uid not in uids:
+                    continue
+                snap = chk_snap
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            self.recent_checks.pop(matched_idx)
+
+        entry: dict[str, Any] = {
+            "ts": now,
+            "cookie": cookie_str,
+            "action_id": action_str,
+            "message": str(message),
+            "icon_name": str(icon_name),
+            "details": details_dict,
+            "uids": uids,
+            "caller_pid": snap.get("pid"),
+            "caller_uid": snap.get("ruid"),
+            "comm": snap.get("comm"),
+            "exe": snap.get("exe"),
+            "argv": snap.get("argv") or [],
+            "cmdline": snap.get("cmdline") or "",
+            "ancestors": snap.get("ancestors") or [],
+        }
+        self.active_requests[cookie_str] = entry
+        self._write_state()
+
+    def _handle_finish_auth(self, cookie: str) -> None:
+        if cookie in self.active_requests:
+            self.active_requests.pop(cookie, None)
+            self._write_state()
+
+    def _dispatch_event(
+        self,
+        iface: str,
+        member: str,
+        sender: str,
+        args: tuple[Any, ...],
+    ) -> bool:
+        if iface == POLKIT_AUTHORITY_IFACE:
+            if member == "CheckAuthorization":
+                self._handle_check_auth(sender, args)
+            elif member == "AuthenticationAgentResponse" and len(args) >= 1:
+                self._handle_finish_auth(str(args[0]))
+            elif member == "AuthenticationAgentResponse2" and len(args) >= 2:
+                self._handle_finish_auth(str(args[1]))
+            elif member == "CancelCheckAuthorization" and len(args) >= 1:
+                cancel_id = str(args[0])
+                self.recent_checks = [
+                    c for c in self.recent_checks if c.get("cancellation_id") != cancel_id
+                ]
+        elif iface == POLKIT_AGENT_IFACE:
+            if member == "BeginAuthentication":
+                self._handle_begin_auth(args)
+            elif member == "CancelAuthentication" and len(args) >= 1:
+                self._handle_finish_auth(str(args[0]))
+        return GLib.SOURCE_REMOVE
+
+    def _on_message(
+        self,
+        _conn: Gio.DBusConnection,
+        message: Gio.DBusMessage,
+        incoming: bool,
+    ) -> Optional[Gio.DBusMessage]:
+        if not incoming:
+            return message
+        if message.get_message_type() == Gio.DBusMessageType.METHOD_CALL:
+            iface = message.get_interface() or ""
+            if iface in (POLKIT_AUTHORITY_IFACE, POLKIT_AGENT_IFACE):
+                member = message.get_member() or ""
+                sender = message.get_sender() or ""
+                body = message.get_body()
+                args = body.unpack() if body is not None else ()
+                GLib.idle_add(self._dispatch_event, iface, member, sender, args)
+                return None
+        return message
+
+    def start(self) -> None:
+        self.monitor_conn.add_filter(self._on_message)
+        match_rules = [
+            f"interface='{POLKIT_AUTHORITY_IFACE}'",
+            f"interface='{POLKIT_AGENT_IFACE}'",
+        ]
+        self.monitor_conn.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.Monitoring",
+            "BecomeMonitor",
+            GLib.Variant("(asu)", (match_rules, 0)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        self._write_state()
+        GLib.timeout_add_seconds(30, self._prune_stale)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.stop)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.stop)
+        self._loop.run()
+
+    def stop(self) -> bool:
+        self.active_requests.clear()
+        try:
+            self._write_state()
+        except OSError:
+            pass
+        if self._loop.is_running():
+            self._loop.quit()
+        return GLib.SOURCE_REMOVE
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Watch Polkit D-Bus requests for FIDO2 PAM GUI")
+    parser.add_argument("--bus-address", default="", help="Override D-Bus address")
+    parser.add_argument("--output", default=POLKIT_CONTEXT_PATH, help="State JSON path")
+    args = parser.parse_args()
+
+    watcher = PolkitDBusWatcher(
+        bus_address=args.bus_address or None,
+        output_path=args.output,
+    )
+    watcher.start()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

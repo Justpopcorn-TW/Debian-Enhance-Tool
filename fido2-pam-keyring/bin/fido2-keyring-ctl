@@ -1,0 +1,1330 @@
+#!/usr/bin/python3 -sP
+"""Management & GUI enrollment CLI for FIDO2 PAM Login + GNOME Keyring Unlock."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import getpass
+import json
+import os
+import pwd
+import select
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+_SELF_PATH = os.path.realpath(__file__)
+_REPO_LIBEXEC = os.path.normpath(os.path.join(os.path.dirname(_SELF_PATH), "..", "libexec"))
+for _cand in ("/usr/local/libexec", _REPO_LIBEXEC):
+    if os.path.isdir(_cand) and _cand not in sys.path:
+        sys.path.insert(0, _cand)
+
+from fido2.cose import CoseKey  # noqa: E402
+from fido2.ctap2.base import Ctap2  # noqa: E402
+from fido2.ctap2.pin import ClientPin  # noqa: E402
+
+from fido2_keyring_lib import (  # noqa: E402
+    DEFAULT_STATE_DIR,
+    DEFAULT_U2F_KEYS_PATH,
+    Fido2KeyringError,
+    HmacSecretMissingError,
+    NoSmartcardError,
+    NotEnrolledError,
+    PinBlockedError,
+    PinInvalidError,
+    STATE_SCHEMA_VERSION,
+    VerificationError,
+    assert_and_extract_hmac_secret,
+    cose_key_from_json,
+    cose_key_to_json,
+    create_unified_hmac_credential,
+    default_pam_origin,
+    detect_locale,
+    load_enrolled_state,
+    load_user_u2f_keys,
+    open_fido2_pcsc_device,
+    save_enrolled_state,
+    state_file_path,
+    unwrap_passphrase,
+    update_u2f_keys_file,
+    validate_username,
+    wrap_passphrase,
+)
+
+PAM_SUCCESS = 0
+PAM_BUF_ERR = 5
+PAM_CONV_ERR = 19
+PAM_PROMPT_ECHO_OFF = 1
+PAM_PROMPT_ECHO_ON = 2
+
+_SESSION_ENV_KEYS = (
+    "LANG",
+    "LC_ALL",
+    "LC_MESSAGES",
+    "LC_CTYPE",
+    "XDG_DATA_DIRS",
+    "GTK_IM_MODULE",
+    "QT_IM_MODULE",
+)
+
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_void_p), ("resp_retcode", ctypes.c_int)]
+
+
+_CONV_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _CONV_CB), ("appdata_ptr", ctypes.c_void_p)]
+
+
+def _run_pam_single_secret_auth(
+    service: str,
+    username: str,
+    secret_bytes: bytes,
+    confdir: Optional[str] = None,
+) -> bool:
+    """Authenticate username against PAM with a single secret using libpam.so.0."""
+    if not secret_bytes or b"\x00" in secret_bytes:
+        return False
+
+    libc = ctypes.CDLL("libc.so.6")
+    libpam = ctypes.CDLL("libpam.so.0")
+
+    libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    libc.calloc.restype = ctypes.c_void_p
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.free.restype = None
+    libc.strdup.argtypes = [ctypes.c_char_p]
+    libc.strdup.restype = ctypes.c_void_p
+
+    libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_authenticate.restype = ctypes.c_int
+    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_end.restype = ctypes.c_int
+
+    answered = False
+
+    def conv_fn(num_msg, msg_ptr, resp_out, _appdata):
+        nonlocal answered
+        if num_msg <= 0:
+            return PAM_CONV_ERR
+        arr_addr = libc.calloc(num_msg, ctypes.sizeof(_PamResponse))
+        if not arr_addr:
+            return PAM_BUF_ERR
+        resp_arr = ctypes.cast(arr_addr, ctypes.POINTER(_PamResponse))
+
+        for i in range(num_msg):
+            style = msg_ptr[i].contents.msg_style
+            if style in (PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON):
+                if answered:
+                    for j in range(i):
+                        if resp_arr[j].resp:
+                            libc.free(resp_arr[j].resp)
+                    libc.free(arr_addr)
+                    return PAM_CONV_ERR
+                answered = True
+                dup = libc.strdup(secret_bytes)
+                if not dup:
+                    for j in range(i):
+                        if resp_arr[j].resp:
+                            libc.free(resp_arr[j].resp)
+                    libc.free(arr_addr)
+                    return PAM_BUF_ERR
+                resp_arr[i].resp = dup
+            else:
+                resp_arr[i].resp = None
+            resp_arr[i].resp_retcode = 0
+
+        resp_out[0] = arr_addr
+        return PAM_SUCCESS
+
+    cb = _CONV_CB(conv_fn)
+    conv = _PamConv(cb, None)
+    pamh = ctypes.c_void_p()
+
+    if confdir is not None and hasattr(libpam, "pam_start_confdir"):
+        libpam.pam_start_confdir.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(_PamConv),
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        libpam.pam_start_confdir.restype = ctypes.c_int
+        start_rc = libpam.pam_start_confdir(
+            service.encode("utf-8"),
+            username.encode("utf-8"),
+            ctypes.byref(conv),
+            confdir.encode("utf-8"),
+            ctypes.byref(pamh),
+        )
+    else:
+        libpam.pam_start.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(_PamConv),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        libpam.pam_start.restype = ctypes.c_int
+        start_rc = libpam.pam_start(
+            service.encode("utf-8"),
+            username.encode("utf-8"),
+            ctypes.byref(conv),
+            ctypes.byref(pamh),
+        )
+
+    if start_rc != PAM_SUCCESS:
+        return False
+
+    auth_rc = libpam.pam_authenticate(pamh, 0)
+    libpam.pam_end(pamh, auth_rc)
+    return auth_rc == PAM_SUCCESS
+
+
+def verify_unix_password(username: str, password: str) -> bool:
+    """Verify user's Linux password directly against /etc/pam.d/common-auth (pam_unix)."""
+    if not password:
+        return False
+    with tempfile.TemporaryDirectory(prefix="fido2-unix-pam-") as tmpdir:
+        svc_file = os.path.join(tmpdir, "fido2-unix-verify")
+        with open(svc_file, "w", encoding="utf-8") as f:
+            f.write("#%PAM-1.0\n@include /etc/pam.d/common-auth\naccount required pam_permit.so\n")
+        return _run_pam_single_secret_auth(
+            service="fido2-unix-verify",
+            username=username,
+            secret_bytes=password.encode("utf-8"),
+            confdir=tmpdir,
+        )
+
+
+def _is_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _read_proc_ruid(pid: int) -> Optional[int]:
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    return int(line.split()[1])
+    except Exception:
+        return None
+    return None
+
+
+def _read_proc_comm(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _read_session_env_for_uid(uid: int) -> dict[str, str]:
+    result: dict[str, str] = {}
+    try:
+        pids = sorted((int(n) for n in os.listdir("/proc") if n.isdigit()), reverse=True)
+    except OSError:
+        return result
+    for pid in pids:
+        if _read_proc_ruid(pid) != uid or _read_proc_comm(pid) != "gnome-shell":
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        for item in raw.split(b"\x00"):
+            if b"=" not in item:
+                continue
+            k_b, v_b = item.split(b"=", 1)
+            key = k_b.decode("utf-8", errors="replace")
+            if key in _SESSION_ENV_KEYS:
+                val = v_b.decode("utf-8", errors="replace").strip()
+                if val:
+                    result[key] = val
+        if result:
+            break
+    return result
+
+
+def find_gui_session(uid: int) -> Optional[tuple[str, str, dict[str, str]]]:
+    runtime_dir = f"/run/user/{uid}"
+    if not _is_socket(os.path.join(runtime_dir, "bus")):
+        return None
+    try:
+        entries = sorted(os.listdir(runtime_dir))
+    except OSError:
+        return None
+    for name in entries:
+        if name.startswith("wayland-") and not name.endswith(".lock"):
+            if _is_socket(os.path.join(runtime_dir, name)):
+                return runtime_dir, name, _read_session_env_for_uid(uid)
+    return None
+
+
+def _detect_default_target_user() -> str:
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    if sudo_user and sudo_user != "root":
+        return sudo_user
+    try:
+        ln = os.getlogin().strip()
+        if ln and ln != "root":
+            return ln
+    except OSError:
+        pass
+    try:
+        for name in sorted(os.listdir("/run/user")):
+            if name.isdigit() and int(name) >= 1000:
+                if _is_socket(f"/run/user/{name}/bus"):
+                    return pwd.getpwuid(int(name)).pw_name
+    except Exception:
+        pass
+    if os.geteuid() != 0:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    raise Fido2KeyringError("Please specify --user <username>")
+
+
+def _gui_strings(locale_str: str, mode: str) -> dict[str, str]:
+    norm = locale_str.split(".", 1)[0].split("@", 1)[0].lower().replace("-", "_")
+    is_hant = norm.startswith(("zh_tw", "zh_hk", "zh_mo", "zh_hant"))
+    is_hans = norm.startswith(("zh_cn", "zh_sg", "zh_hans")) or norm == "zh"
+
+    if is_hant:
+        return {
+            "title": "重新加密 FIDO2 鑰匙圈密碼" if mode == "rewrap" else "綁定 FIDO2 系統登入與 GNOME 鑰匙圈",
+            "subtitle": "輸入目前的 Linux 系統／鑰匙圈密碼與 FIDO2 智慧卡 PIN 碼。\n登入時即可用一張卡同時解鎖系統與 GNOME 鑰匙圈。",
+            "pw_label": "目前的 Linux / 鑰匙圈密碼",
+            "pw_placeholder": "輸入 Linux 登入密碼",
+            "pin_label": "FIDO2 智慧卡 PIN 碼",
+            "pin_placeholder": "輸入 FIDO2 卡 PIN 碼",
+            "cancel": "取消",
+            "submit": "重新綁定" if mode == "rewrap" else "驗證並綁定",
+            "verifying": "正在驗證密碼並與 FIDO2 智慧卡進行硬體金鑰封裝…",
+            "bad_pw": "Linux 密碼錯誤，請重新輸入（尚未存取 FIDO2 智慧卡）。",
+            "bad_pin_retries": "FIDO2 卡 PIN 碼錯誤（剩餘重試次數：{retries}），請重新輸入。",
+            "bad_pin": "FIDO2 卡 PIN 碼錯誤，請重新輸入。",
+        }
+    if is_hans:
+        return {
+            "title": "重新加密 FIDO2 密钥环密码" if mode == "rewrap" else "绑定 FIDO2 系统登录与 GNOME 密钥环",
+            "subtitle": "输入当前的 Linux 系统/密钥环密码与 FIDO2 智能卡 PIN 码。\n登录时即可用一张卡同时解锁系统与 GNOME 密钥环。",
+            "pw_label": "当前的 Linux / 密钥环密码",
+            "pw_placeholder": "输入 Linux 登录密码",
+            "pin_label": "FIDO2 智能卡 PIN 码",
+            "pin_placeholder": "输入 FIDO2 卡 PIN 码",
+            "cancel": "取消",
+            "submit": "重新绑定" if mode == "rewrap" else "验证并绑定",
+            "verifying": "正在验证密码并与 FIDO2 智能卡进行硬件密钥封装…",
+            "bad_pw": "Linux 密码错误，请重新输入（尚未访问 FIDO2 智能卡）。",
+            "bad_pin_retries": "FIDO2 卡 PIN 码错误（剩余重试次数：{retries}），请重新输入。",
+            "bad_pin": "FIDO2 卡 PIN 码错误，请重新输入。",
+        }
+    return {
+        "title": "Re-wrap FIDO2 GNOME Keyring Secret" if mode == "rewrap" else "Enroll FIDO2 Login & GNOME Keyring",
+        "subtitle": "Enter your current Linux / Keyring password and FIDO2 smartcard PIN\nto enable single-prompt FIDO2 login and automatic keyring unlock.",
+        "pw_label": "Current Linux / Keyring Password",
+        "pw_placeholder": "Linux login password",
+        "pin_label": "FIDO2 Smartcard PIN",
+        "pin_placeholder": "FIDO2 card PIN",
+        "cancel": "Cancel",
+        "submit": "Re-wrap" if mode == "rewrap" else "Verify & Enroll",
+        "verifying": "Verifying password and wrapping secret with FIDO2 smartcard…",
+        "bad_pw": "Incorrect Linux password. Please try again (FIDO2 card was not touched).",
+        "bad_pin_retries": "Incorrect FIDO2 card PIN ({retries} retries remaining). Try again.",
+        "bad_pin": "Incorrect FIDO2 card PIN. Please try again.",
+    }
+
+
+def _run_gtk4_gui_dialog_process() -> int:
+    """Unprivileged GTK4/Adwaita dialog running inside the user's GNOME Wayland session."""
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+    raw_ctx = os.environ.get("FIDO2_ENROLL_CONTEXT", "{}")
+    try:
+        ctx = json.loads(raw_ctx)
+    except ValueError:
+        ctx = {}
+
+    lang = str(ctx.get("lang") or detect_locale())
+    mode = str(ctx.get("mode") or "enroll")
+    username = str(ctx.get("username") or os.environ.get("USER", "user"))
+    reader_info = str(ctx.get("reader_info") or "")
+    timeout_secs = int(ctx.get("timeout_secs") or 110)
+    tr = _gui_strings(lang, mode)
+
+    css = """
+    window.fido-enroll-win, window.fido-enroll-win.background {
+        background-color: transparent;
+        background-image: none;
+    }
+    .fido-enroll-card {
+        background-color: #36363a;
+        border-radius: 18px;
+        padding: 26px 26px 24px 26px;
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+        color: #ffffff;
+    }
+    .fido-enroll-title {
+        font-size: 19px;
+        font-weight: 800;
+        color: #ffffff;
+    }
+    .fido-enroll-sub {
+        font-size: 13.5px;
+        color: rgba(255, 255, 255, 0.86);
+    }
+    .fido-enroll-chip {
+        background-color: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 10px;
+        padding: 8px 12px;
+        font-size: 12.5px;
+        color: rgba(255, 255, 255, 0.88);
+    }
+    .fido-field-label {
+        font-size: 13px;
+        font-weight: 700;
+        color: rgba(255, 255, 255, 0.92);
+    }
+    window.fido-enroll-win entry.fido-input {
+        background-color: #48484c;
+        background-image: none;
+        color: #ffffff;
+        caret-color: #ffffff;
+        border-radius: 8px;
+        min-height: 40px;
+        padding: 4px 10px;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+    }
+    window.fido-enroll-win entry.fido-input:focus-within {
+        background-color: #4b4d54;
+        box-shadow: inset 0 0 0 2px rgba(120, 174, 233, 0.88);
+    }
+    window.fido-enroll-win entry.fido-input.fido-error-ring {
+        box-shadow: inset 0 0 0 2px rgba(246, 97, 81, 0.90);
+    }
+    .fido-status-err {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: #ff7b63;
+    }
+    .fido-status-info {
+        font-size: 12.5px;
+        font-weight: 500;
+        color: #8cc4ff;
+    }
+    window.fido-enroll-win button.fido-btn {
+        background-color: rgba(255, 255, 255, 0.10);
+        background-image: none;
+        color: #ffffff;
+        font-weight: 700;
+        font-size: 14px;
+        border-radius: 12px;
+        min-height: 44px;
+        padding: 8px 16px;
+        border: none;
+    }
+    window.fido-enroll-win button.fido-btn:hover {
+        background-color: rgba(255, 255, 255, 0.16);
+    }
+    window.fido-enroll-win button.fido-btn-primary {
+        background-color: #3584e4;
+    }
+    window.fido-enroll-win button.fido-btn-primary:hover {
+        background-color: #4a93ec;
+    }
+    window.fido-enroll-win button.fido-btn:disabled {
+        color: rgba(255, 255, 255, 0.42);
+        background-color: rgba(255, 255, 255, 0.07);
+    }
+    """
+
+    class EnrollDialogApp(Adw.Application):
+        def __init__(self) -> None:
+            super().__init__(flags=Gio.ApplicationFlags.NON_UNIQUE)
+            self.exit_code = 1
+            self._timeout_id = 0
+            self._stdin_stream: Optional[Gio.DataInputStream] = None
+
+        def do_startup(self) -> None:
+            Adw.Application.do_startup(self)
+            Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+            display = Gdk.Display.get_default()
+            if display is not None:
+                provider = Gtk.CssProvider()
+                provider.load_from_string(css)
+                Gtk.StyleContext.add_provider_for_display(
+                    display,
+                    provider,
+                    Gtk.STYLE_PROVIDER_PRIORITY_USER,
+                )
+
+        def do_activate(self) -> None:
+            win = Gtk.ApplicationWindow(application=self, title=tr["title"])
+            win.set_decorated(False)
+            win.set_resizable(False)
+            win.set_modal(True)
+            win.add_css_class("fido-enroll-win")
+
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            card.add_css_class("fido-enroll-card")
+            card.set_size_request(468, -1)
+            card.set_margin_top(18)
+            card.set_margin_bottom(18)
+            card.set_margin_start(18)
+            card.set_margin_end(18)
+
+            title_lbl = Gtk.Label(label=tr["title"])
+            title_lbl.add_css_class("fido-enroll-title")
+            title_lbl.set_halign(Gtk.Align.CENTER)
+            title_lbl.set_justify(Gtk.Justification.CENTER)
+            title_lbl.set_wrap(True)
+            card.append(title_lbl)
+
+            sub_lbl = Gtk.Label(label=tr["subtitle"])
+            sub_lbl.add_css_class("fido-enroll-sub")
+            sub_lbl.set_halign(Gtk.Align.CENTER)
+            sub_lbl.set_justify(Gtk.Justification.CENTER)
+            sub_lbl.set_wrap(True)
+            sub_lbl.set_margin_top(8)
+            card.append(sub_lbl)
+
+            chip_text = f"使用者：{username}" + (f"  |  {reader_info}" if reader_info else "")
+            chip_lbl = Gtk.Label(label=chip_text)
+            chip_lbl.add_css_class("fido-enroll-chip")
+            chip_lbl.set_margin_top(14)
+            chip_lbl.set_wrap(True)
+            card.append(chip_lbl)
+
+            pw_lbl = Gtk.Label(label=tr["pw_label"], xalign=0.0)
+            pw_lbl.add_css_class("fido-field-label")
+            pw_lbl.set_margin_top(16)
+            card.append(pw_lbl)
+
+            pw_entry = Gtk.PasswordEntry()
+            pw_entry.add_css_class("fido-input")
+            pw_entry.set_property("placeholder-text", tr["pw_placeholder"])
+            pw_entry.set_show_peek_icon(True)
+            pw_entry.set_margin_top(6)
+            card.append(pw_entry)
+
+            pin_lbl = Gtk.Label(label=tr["pin_label"], xalign=0.0)
+            pin_lbl.add_css_class("fido-field-label")
+            pin_lbl.set_margin_top(14)
+            card.append(pin_lbl)
+
+            pin_entry = Gtk.PasswordEntry()
+            pin_entry.add_css_class("fido-input")
+            pin_entry.set_property("placeholder-text", tr["pin_placeholder"])
+            pin_entry.set_show_peek_icon(True)
+            pin_entry.set_margin_top(6)
+            card.append(pin_entry)
+
+            status_lbl = Gtk.Label(label="")
+            status_lbl.set_halign(Gtk.Align.CENTER)
+            status_lbl.set_justify(Gtk.Justification.CENTER)
+            status_lbl.set_wrap(True)
+            status_lbl.set_max_width_chars(46)
+            status_lbl.set_margin_top(10)
+            status_lbl.set_visible(False)
+            card.append(status_lbl)
+
+            btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            btn_box.set_homogeneous(True)
+            btn_box.set_margin_top(18)
+
+            cancel_btn = Gtk.Button(label=tr["cancel"])
+            cancel_btn.add_css_class("fido-btn")
+
+            submit_btn = Gtk.Button(label=tr["submit"])
+            submit_btn.add_css_class("fido-btn")
+            submit_btn.add_css_class("fido-btn-primary")
+            submit_btn.set_sensitive(False)
+
+            btn_box.append(cancel_btn)
+            btn_box.append(submit_btn)
+            card.append(btn_box)
+
+            handle = Gtk.WindowHandle()
+            handle.set_child(card)
+            win.set_child(handle)
+
+            busy = False
+            closed = False
+
+            def clear_timeout() -> None:
+                if self._timeout_id:
+                    GLib.source_remove(self._timeout_id)
+                    self._timeout_id = 0
+
+            def arm_timeout() -> None:
+                clear_timeout()
+                self._timeout_id = GLib.timeout_add_seconds(max(15, timeout_secs), on_cancel)
+
+            def update_submit_sensitivity(*_a: object) -> None:
+                if not busy:
+                    ok = len(pw_entry.get_text()) > 0 and len(pin_entry.get_text()) > 0
+                    submit_btn.set_sensitive(ok)
+
+            def on_cancel(*_a: object) -> bool:
+                nonlocal closed
+                if closed:
+                    return GLib.SOURCE_REMOVE
+                closed = True
+                clear_timeout()
+                self.exit_code = 1
+                try:
+                    sys.stdout.write(json.dumps({"action": "cancel"}) + "\n")
+                    sys.stdout.flush()
+                except OSError:
+                    pass
+                self.quit()
+                return GLib.SOURCE_REMOVE
+
+            def on_parent_reply(stream: Gio.DataInputStream, res: Gio.AsyncResult) -> None:
+                nonlocal busy, closed
+                try:
+                    line_b, _len = stream.read_line_finish(res)
+                except Exception:
+                    line_b = None
+
+                if closed:
+                    return
+                if not line_b:
+                    on_cancel()
+                    return
+
+                try:
+                    reply = json.loads(line_b.decode("utf-8", errors="replace"))
+                except ValueError:
+                    on_cancel()
+                    return
+
+                st = reply.get("status")
+                if st == "ok":
+                    closed = True
+                    clear_timeout()
+                    self.exit_code = 0
+                    self.quit()
+                    return
+
+                if st == "error":
+                    busy = False
+                    field = str(reply.get("field") or "")
+                    msg = str(reply.get("message") or "Authentication failed.")
+                    status_lbl.remove_css_class("fido-status-info")
+                    status_lbl.add_css_class("fido-status-err")
+                    status_lbl.set_text(msg)
+                    status_lbl.set_visible(True)
+                    pw_entry.set_sensitive(True)
+                    pin_entry.set_sensitive(True)
+
+                    if field == "password":
+                        pw_entry.add_css_class("fido-error-ring")
+                        pw_entry.set_text("")
+                        pw_entry.grab_focus()
+                    elif field == "pin":
+                        pin_entry.add_css_class("fido-error-ring")
+                        pin_entry.set_text("")
+                        pin_entry.grab_focus()
+                    else:
+                        pin_entry.grab_focus()
+
+                    update_submit_sensitivity()
+                    arm_timeout()
+                    return
+
+                closed = True
+                clear_timeout()
+                self.exit_code = 1
+                self.quit()
+
+            def on_submit(*_a: object) -> None:
+                nonlocal busy
+                if busy or closed:
+                    return
+                pw_val = pw_entry.get_text()
+                pin_val = pin_entry.get_text()
+                if not pw_val:
+                    pw_entry.grab_focus()
+                    return
+                if not pin_val:
+                    pin_entry.grab_focus()
+                    return
+
+                busy = True
+                clear_timeout()
+                pw_entry.remove_css_class("fido-error-ring")
+                pin_entry.remove_css_class("fido-error-ring")
+                pw_entry.set_sensitive(False)
+                pin_entry.set_sensitive(False)
+                submit_btn.set_sensitive(False)
+                status_lbl.remove_css_class("fido-status-err")
+                status_lbl.add_css_class("fido-status-info")
+                status_lbl.set_text(tr["verifying"])
+                status_lbl.set_visible(True)
+
+                try:
+                    sys.stdout.write(
+                        json.dumps({"action": "submit", "password": pw_val, "pin": pin_val}) + "\n"
+                    )
+                    sys.stdout.flush()
+                except OSError:
+                    on_cancel()
+                    return
+
+                if self._stdin_stream is None:
+                    self._stdin_stream = Gio.DataInputStream.new(
+                        Gio.UnixInputStream.new(0, False)
+                    )
+                self._stdin_stream.read_line_async(
+                    GLib.PRIORITY_DEFAULT,
+                    None,
+                    on_parent_reply,
+                )
+
+            def on_pw_changed(_e: Gtk.Editable) -> None:
+                pw_entry.remove_css_class("fido-error-ring")
+                update_submit_sensitivity()
+                arm_timeout()
+
+            def on_pin_changed(_e: Gtk.Editable) -> None:
+                pin_entry.remove_css_class("fido-error-ring")
+                update_submit_sensitivity()
+                arm_timeout()
+
+            pw_entry.connect("changed", on_pw_changed)
+            pin_entry.connect("changed", on_pin_changed)
+            pw_entry.connect("activate", lambda *_a: pin_entry.grab_focus())
+            pin_entry.connect("activate", on_submit)
+            submit_btn.connect("clicked", on_submit)
+            cancel_btn.connect("clicked", on_cancel)
+            win.connect("close-request", lambda *_a: (on_cancel(), False)[1])
+
+            key_ctrl = Gtk.EventControllerKey()
+            key_ctrl.connect(
+                "key-pressed",
+                lambda _c, kv, _kc, _st: (on_cancel(), True)[1]
+                if kv == Gdk.KEY_Escape
+                else False,
+            )
+            win.add_controller(key_ctrl)
+
+            arm_timeout()
+            win.present()
+            pw_entry.grab_focus()
+
+    app = EnrollDialogApp()
+    app.run([])
+    return app.exit_code
+
+
+def _read_pipe_line(fd: int, buf: bytearray, timeout_secs: float) -> Optional[bytes]:
+    deadline = time.monotonic() + timeout_secs
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            return line
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        rlist, _, _ = select.select([fd], [], [], rem)
+        if not rlist:
+            return None
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+
+
+def _send_gui_reply(proc: subprocess.Popen[bytes], payload: dict[str, Any]) -> bool:
+    if proc.stdin is None:
+        return False
+    try:
+        proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        return True
+    except OSError:
+        return False
+
+
+def _launch_gui_dialog(
+    pw: pwd.struct_passwd,
+    runtime_dir: str,
+    wayland_display: str,
+    session_env: dict[str, str],
+    mode: str,
+    reader_info: str,
+    timeout_secs: int = 110,
+) -> subprocess.Popen[bytes]:
+    lang = session_env.get("LANG") or detect_locale()
+    xdg_data_dirs = session_env.get(
+        "XDG_DATA_DIRS",
+        f"/usr/share/gnome:{pw.pw_dir}/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share/:/usr/share/",
+    )
+    ctx = {
+        "lang": lang,
+        "mode": mode,
+        "username": pw.pw_name,
+        "reader_info": reader_info,
+        "timeout_secs": timeout_secs,
+    }
+    env_args = [
+        f"HOME={pw.pw_dir}",
+        f"USER={pw.pw_name}",
+        f"LOGNAME={pw.pw_name}",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        f"XDG_RUNTIME_DIR={runtime_dir}",
+        f"WAYLAND_DISPLAY={wayland_display}",
+        f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus",
+        "XDG_CURRENT_DESKTOP=GNOME",
+        "XDG_SESSION_DESKTOP=gnome",
+        "XDG_SESSION_TYPE=wayland",
+        f"XDG_DATA_DIRS={xdg_data_dirs}",
+        f"LANG={lang}",
+        f"FIDO2_ENROLL_CONTEXT={json.dumps(ctx, ensure_ascii=False)}",
+    ]
+    for opt_key in ("LC_ALL", "LC_MESSAGES", "LC_CTYPE", "GTK_IM_MODULE"):
+        if opt_key in session_env:
+            env_args.append(f"{opt_key}={session_env[opt_key]}")
+
+    cmd = [
+        "/usr/sbin/runuser",
+        "-u",
+        pw.pw_name,
+        "--",
+        "/usr/bin/env",
+        "-i",
+        *env_args,
+        "/usr/bin/python3",
+        "-sP",
+        _SELF_PATH,
+        "_gui-dialog",
+    ]
+    return subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+
+
+def cmd_check_card(_args: argparse.Namespace) -> int:
+    with open_fido2_pcsc_device() as (dev, reader_name):
+        ctap = Ctap2(dev)
+        info = ctap.info
+        pin_retries: Optional[int] = None
+        power_cycle: Optional[bool] = None
+        if ClientPin.is_supported(info):
+            try:
+                pin_retries, power_cycle = ClientPin(ctap).get_pin_retries()
+            except Exception:
+                pass
+
+        summary = {
+            "reader": reader_name,
+            "cbor_apdu_p1": f"0x{dev._cbor_p1:02x}",
+            "versions": list(info.versions or []),
+            "extensions": list(info.extensions or []),
+            "hmac_secret_supported": "hmac-secret" in (info.extensions or []),
+            "pin_uv_protocols": list(info.pin_uv_protocols or []),
+            "options": dict(info.options or {}),
+            "pin_retries": pin_retries,
+            "power_cycle_required": power_cycle,
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0 if summary["hmac_secret_supported"] else 2
+
+
+def _perform_enrollment_core(
+    pw: pwd.struct_passwd,
+    linux_password: str,
+    fido2_pin: str,
+    rp_id: str,
+    state_dir: str,
+    u2f_keys_path: str,
+    rewrap_only: bool = False,
+) -> dict[str, Any]:
+    """Execute card assertion (reusing u2f_keys or upgrading to unified hmac-secret credential) and wrap secret."""
+    username = pw.pw_name
+    passphrase_bytes = linux_password.encode("utf-8")
+
+    with open_fido2_pcsc_device() as (dev, reader_name):
+        ctap = Ctap2(dev)
+        if "hmac-secret" not in (ctap.info.extensions or []):
+            raise Fido2KeyringError("Connected FIDO2 card does not support the CTAP2 hmac-secret extension")
+
+        cred_source = ""
+        u2f_backup_path: Optional[str] = None
+        cred_id: bytes
+        cose_key: CoseKey
+        hmac_salt = os.urandom(32)
+        prev_sign_count = 0
+
+        if rewrap_only:
+            old_state = load_enrolled_state(username, state_dir=state_dir)
+            rp_id = str(old_state["rp_id"])
+            cred_id = bytes.fromhex(str(old_state["cred_id_hex"]))
+            cose_key = cose_key_from_json(old_state["cose_public_key"])
+            hmac_salt = bytes.fromhex(str(old_state["hmac_salt_hex"]))
+            prev_sign_count = int(old_state.get("sign_count", 0))
+            cred_source = str(old_state.get("credential_source", "existing_enrolled"))
+            hmac_output, sign_count = assert_and_extract_hmac_secret(
+                ctap=ctap,
+                rp_id=rp_id,
+                cred_id=cred_id,
+                cose_key=cose_key,
+                pin=fido2_pin,
+                hmac_salt=hmac_salt,
+                prev_sign_count=prev_sign_count,
+            )
+        else:
+            u2f_entries = load_user_u2f_keys(username, path=u2f_keys_path)
+            reused = False
+            hmac_output = b""
+            sign_count = 0
+
+            if u2f_entries:
+                primary = u2f_entries[0]
+                try:
+                    hmac_output, sign_count = assert_and_extract_hmac_secret(
+                        ctap=ctap,
+                        rp_id=rp_id,
+                        cred_id=primary.cred_id,
+                        cose_key=primary.cose_key,
+                        pin=fido2_pin,
+                        hmac_salt=hmac_salt,
+                        prev_sign_count=0,
+                    )
+                    cred_id = primary.cred_id
+                    cose_key = primary.cose_key
+                    cred_source = "reused_u2f_keys_native_hmac_secret"
+                    reused = True
+                except HmacSecretMissingError:
+                    reused = False
+
+            if not reused:
+                had_prior_u2f = bool(u2f_entries)
+                prior_opts = u2f_entries[0].options if u2f_entries else "+presence+pin"
+                cred_id, cose_key = create_unified_hmac_credential(
+                    ctap=ctap,
+                    rp_id=rp_id,
+                    username=username,
+                    pin=fido2_pin,
+                )
+                # Verify live hmac-secret extraction on the new credential BEFORE updating u2f_keys
+                hmac_output, sign_count = assert_and_extract_hmac_secret(
+                    ctap=ctap,
+                    rp_id=rp_id,
+                    cred_id=cred_id,
+                    cose_key=cose_key,
+                    pin=fido2_pin,
+                    hmac_salt=hmac_salt,
+                    prev_sign_count=0,
+                )
+                u2f_backup_path = update_u2f_keys_file(
+                    username=username,
+                    cred_id=cred_id,
+                    cose_key=cose_key,
+                    options=prior_opts,
+                    path=u2f_keys_path,
+                )
+                cred_source = (
+                    "upgraded_unified_u2f_keys_hmac_secret"
+                    if had_prior_u2f
+                    else "created_unified_u2f_keys_hmac_secret"
+                )
+
+    u2f_modified = cred_source != "reused_u2f_keys_native_hmac_secret" and not rewrap_only
+    pam_u2f_ok: Optional[bool] = None
+    if u2f_modified and os.path.isfile("/etc/pam.d/fido2-pin-verify"):
+        pam_u2f_ok = _run_pam_single_secret_auth(
+            service="fido2-pin-verify",
+            username=username,
+            secret_bytes=fido2_pin.encode("utf-8"),
+        )
+        if not pam_u2f_ok:
+            if u2f_backup_path and os.path.isfile(u2f_backup_path):
+                os.replace(u2f_backup_path, u2f_keys_path)
+            raise VerificationError(
+                "Unified credential failed pam_u2f verification; restored original /etc/Yubico/u2f_keys!"
+            )
+
+    hkdf_salt, nonce, ciphertext = wrap_passphrase(
+        passphrase=passphrase_bytes,
+        hmac_output=hmac_output,
+        uid=pw.pw_uid,
+        username=username,
+        rp_id=rp_id,
+        cred_id=cred_id,
+    )
+
+    # Immediate offline AEAD unwrap integrity check before saving
+    recovered = unwrap_passphrase(
+        ciphertext=ciphertext,
+        hmac_output=hmac_output,
+        hkdf_salt=hkdf_salt,
+        nonce=nonce,
+        uid=pw.pw_uid,
+        username=username,
+        rp_id=rp_id,
+        cred_id=cred_id,
+    )
+    if recovered != passphrase_bytes:
+        raise VerificationError("Offline unwrap integrity check failed!")
+
+    state_obj = {
+        "version": STATE_SCHEMA_VERSION,
+        "user": username,
+        "uid": pw.pw_uid,
+        "rp_id": rp_id,
+        "cred_id_hex": cred_id.hex(),
+        "cose_public_key": cose_key_to_json(cose_key),
+        "hmac_salt_hex": hmac_salt.hex(),
+        "hkdf_salt_hex": hkdf_salt.hex(),
+        "nonce_hex": nonce.hex(),
+        "ciphertext_hex": ciphertext.hex(),
+        "sign_count": sign_count,
+        "credential_source": cred_source,
+        "enrolled_at": datetime.now(timezone.utc).isoformat(),
+    }
+    saved_path = save_enrolled_state(username, state_obj, state_dir=state_dir)
+
+    # Reload from disk and verify disk JSON integrity as well
+    reloaded = load_enrolled_state(username, state_dir=state_dir)
+    disk_recovered = unwrap_passphrase(
+        ciphertext=bytes.fromhex(reloaded["ciphertext_hex"]),
+        hmac_output=hmac_output,
+        hkdf_salt=bytes.fromhex(reloaded["hkdf_salt_hex"]),
+        nonce=bytes.fromhex(reloaded["nonce_hex"]),
+        uid=int(reloaded["uid"]),
+        username=str(reloaded["user"]),
+        rp_id=str(reloaded["rp_id"]),
+        cred_id=bytes.fromhex(reloaded["cred_id_hex"]),
+    )
+    if disk_recovered != passphrase_bytes:
+        raise VerificationError("Reloaded state file unwrap integrity check failed!")
+
+    return {
+        "status": "enrolled",
+        "user": username,
+        "uid": pw.pw_uid,
+        "reader": reader_name,
+        "rp_id": rp_id,
+        "credential_id_prefix": cred_id.hex()[:16] + "...",
+        "credential_source": cred_source,
+        "u2f_keys_modified": u2f_modified,
+        "u2f_keys_backup": u2f_backup_path,
+        "pam_u2f_verified": pam_u2f_ok,
+        "state_file": saved_path,
+        "sign_count": sign_count,
+        "integrity_verified": True,
+    }
+
+
+def _enroll_or_rewrap(args: argparse.Namespace, rewrap_only: bool) -> int:
+    if os.geteuid() != 0:
+        print("Error: enroll/rewrap must be run as root (sudo fido2-keyring-ctl ...).", file=sys.stderr)
+        return 1
+
+    username = args.user or _detect_default_target_user()
+    validate_username(username)
+    pw = pwd.getpwnam(username)
+    if pw.pw_uid == 0:
+        print("Error: root user cannot be enrolled for GNOME Keyring FIDO2 unlock.", file=sys.stderr)
+        return 1
+
+    rp_id = args.origin or default_pam_origin()
+
+    # Pre-check card presence before prompting user
+    with open_fido2_pcsc_device() as (dev, reader_name):
+        ctap = Ctap2(dev)
+        if "hmac-secret" not in (ctap.info.extensions or []):
+            print("Error: Connected FIDO2 smartcard does not support hmac-secret.", file=sys.stderr)
+            return 2
+        retries_str = ""
+        if ClientPin.is_supported(ctap.info):
+            try:
+                retries, _ = ClientPin(ctap).get_pin_retries()
+                if retries == 0:
+                    print("Error: FIDO2 smartcard PIN is blocked (0 retries remaining).", file=sys.stderr)
+                    return 3
+                retries_str = f"PIN retries: {retries}"
+            except Exception:
+                pass
+        reader_summary = f"{reader_name}" + (f" ({retries_str})" if retries_str else "")
+
+    gui_session = find_gui_session(pw.pw_uid)
+    use_gui = bool(args.gui) or (not sys.stdin.isatty() and gui_session is not None)
+
+    if use_gui:
+        if gui_session is None:
+            print(f"Error: No active GNOME Wayland session found for {username} (uid={pw.pw_uid}).", file=sys.stderr)
+            return 1
+        runtime_dir, wayland_display, session_env = gui_session
+        lang = session_env.get("LANG") or detect_locale()
+        tr = _gui_strings(lang, "rewrap" if rewrap_only else "enroll")
+
+        proc = _launch_gui_dialog(
+            pw=pw,
+            runtime_dir=runtime_dir,
+            wayland_display=wayland_display,
+            session_env=session_env,
+            mode="rewrap" if rewrap_only else "enroll",
+            reader_info=reader_summary,
+            timeout_secs=110,
+        )
+        assert proc.stdout is not None
+        buf = bytearray()
+        stdout_fd = proc.stdout.fileno()
+        try:
+            while True:
+                line = _read_pipe_line(stdout_fd, buf, 115.0)
+                if not line:
+                    err_out = b""
+                    if proc.stderr is not None:
+                        try:
+                            err_out = proc.stderr.read()
+                        except Exception:
+                            pass
+                    if err_out:
+                        sys.stderr.write(err_out.decode("utf-8", errors="replace"))
+                    print("Enrollment cancelled or timed out.", file=sys.stderr)
+                    return 1
+
+                msg = json.loads(line.decode("utf-8", errors="replace"))
+                if msg.get("action") != "submit":
+                    print("Enrollment cancelled by user.", file=sys.stderr)
+                    return 1
+
+                linux_pw = str(msg.get("password") or "")
+                fido_pin = str(msg.get("pin") or "")
+
+                # Step 1: Verify Linux password BEFORE touching card!
+                if not verify_unix_password(username, linux_pw):
+                    _send_gui_reply(
+                        proc,
+                        {"status": "error", "field": "password", "message": tr["bad_pw"]},
+                    )
+                    continue
+
+                # Step 2: Run single-attempt FIDO2 card assertion / enrollment (never auto-retry wrong PIN!)
+                try:
+                    result = _perform_enrollment_core(
+                        pw=pw,
+                        linux_password=linux_pw,
+                        fido2_pin=fido_pin,
+                        rp_id=rp_id,
+                        state_dir=args.state_dir,
+                        u2f_keys_path=args.u2f_keys,
+                        rewrap_only=rewrap_only,
+                    )
+                except PinInvalidError as exc:
+                    err_msg = (
+                        tr["bad_pin_retries"].format(retries=exc.retries_remaining)
+                        if exc.retries_remaining is not None
+                        else tr["bad_pin"]
+                    )
+                    _send_gui_reply(
+                        proc,
+                        {"status": "error", "field": "pin", "message": err_msg},
+                    )
+                    continue
+                except PinBlockedError as exc:
+                    _send_gui_reply(proc, {"status": "abort", "message": str(exc)})
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 3
+                except Exception as exc:
+                    traceback.print_exc(file=sys.stderr)
+                    _send_gui_reply(proc, {"status": "abort", "message": str(exc)})
+                    print(f"Error during enrollment: {exc}", file=sys.stderr)
+                    return 1
+
+                _send_gui_reply(proc, {"status": "ok"})
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return 0
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+    # Interactive TTY fallback
+    print(f"Detected FIDO2 smartcard on: {reader_summary}")
+    linux_pw = getpass.getpass(f"Current Linux / Keyring password for {username}: ")
+    if not verify_unix_password(username, linux_pw):
+        print("Error: Incorrect Linux password (FIDO2 card was not touched).", file=sys.stderr)
+        return 1
+
+    fido_pin = getpass.getpass("FIDO2 Smartcard PIN: ")
+    if not fido_pin:
+        print("Error: Empty FIDO2 PIN.", file=sys.stderr)
+        return 1
+
+    result = _perform_enrollment_core(
+        pw=pw,
+        linux_password=linux_pw,
+        fido2_pin=fido_pin,
+        rp_id=rp_id,
+        state_dir=args.state_dir,
+        u2f_keys_path=args.u2f_keys,
+        rewrap_only=rewrap_only,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    username = args.user or _detect_default_target_user()
+    validate_username(username)
+    path = state_file_path(username, state_dir=args.state_dir)
+    enrolled = os.path.isfile(path)
+    info: dict[str, Any] = {
+        "user": username,
+        "enrolled": enrolled,
+        "state_file": path,
+    }
+    if enrolled:
+        state = load_enrolled_state(username, state_dir=args.state_dir)
+        st = os.stat(path)
+        info.update(
+            {
+                "uid": state.get("uid"),
+                "rp_id": state.get("rp_id"),
+                "credential_id_prefix": str(state.get("cred_id_hex", ""))[:16] + "...",
+                "credential_source": state.get("credential_source"),
+                "sign_count": state.get("sign_count"),
+                "enrolled_at": state.get("enrolled_at"),
+                "mode": oct(stat.S_IMODE(st.st_mode)),
+            }
+        )
+    try:
+        with open_fido2_pcsc_device() as (dev, reader_name):
+            ctap = Ctap2(dev)
+            info["card_present"] = True
+            info["reader"] = reader_name
+            info["hmac_secret_supported"] = "hmac-secret" in (ctap.info.extensions or [])
+    except NoSmartcardError:
+        info["card_present"] = False
+
+    print(json.dumps(info, indent=2, ensure_ascii=False))
+    return 0 if enrolled else 1
+
+
+def cmd_revoke(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Error: revoke must be run as root.", file=sys.stderr)
+        return 1
+    username = args.user or _detect_default_target_user()
+    validate_username(username)
+    path = state_file_path(username, state_dir=args.state_dir)
+    if os.path.isfile(path):
+        os.unlink(path)
+        print(f"Revoked FIDO2 keyring state for {username} ({path} removed).")
+    else:
+        print(f"User {username} was not enrolled ({path} not present).")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="fido2-keyring-ctl",
+        description="Manage FIDO2 system login + automatic GNOME Keyring unlock.",
+    )
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sub.add_parser("check-card", help="Inspect connected PC/SC FIDO2 smartcard capabilities.")
+
+    for name, help_text in (
+        ("enroll", "Enroll user's FIDO2 card + wrap GNOME Keyring passphrase."),
+        ("rewrap", "Re-wrap an updated Linux / Keyring password with existing credential."),
+    ):
+        sp = sub.add_parser(name, help=help_text)
+        sp.add_argument("--user", default="", help="Target Linux username.")
+        sp.add_argument("--origin", default="", help="PAM U2F RP ID (default: pam://<hostname>).")
+        sp.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+        sp.add_argument("--u2f-keys", default=DEFAULT_U2F_KEYS_PATH)
+        sp.add_argument("--gui", action="store_true", help="Prompt via GTK4 dialog on user's GNOME Wayland session.")
+
+    st_p = sub.add_parser("status", help="Show enrollment status and smartcard presence.")
+    st_p.add_argument("--user", default="")
+    st_p.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+
+    rev_p = sub.add_parser("revoke", help="Remove user's wrapped keyring state file.")
+    rev_p.add_argument("--user", default="")
+    rev_p.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+
+    sub.add_parser("_gui-dialog", help=argparse.SUPPRESS)
+    return p
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.subcmd == "_gui-dialog":
+        return _run_gtk4_gui_dialog_process()
+
+    try:
+        if args.subcmd == "check-card":
+            return cmd_check_card(args)
+        if args.subcmd == "enroll":
+            return _enroll_or_rewrap(args, rewrap_only=False)
+        if args.subcmd == "rewrap":
+            return _enroll_or_rewrap(args, rewrap_only=True)
+        if args.subcmd == "status":
+            return cmd_status(args)
+        if args.subcmd == "revoke":
+            return cmd_revoke(args)
+    except (Fido2KeyringError, NotEnrolledError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

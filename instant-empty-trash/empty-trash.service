@@ -1,0 +1,6 @@
+[Unit]
+Description=Instantly empty Trash
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'find %h/.local/share/Trash/files %h/.local/share/Trash/info -mindepth 1 -delete'

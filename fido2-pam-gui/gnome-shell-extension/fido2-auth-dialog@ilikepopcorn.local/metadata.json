@@ -1,0 +1,12 @@
+{
+  "uuid": "fido2-auth-dialog@ilikepopcorn.local",
+  "name": "FIDO2 Authentication Dialog",
+  "description": "Native GNOME Shell system-modal dialog with fullscreen lightbox dimmer for FIDO2 PAM authentication (Polkit & sudo).",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49"
+  ],
+  "version": 1
+}

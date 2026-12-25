@@ -1,0 +1,1082 @@
+#!/usr/bin/python3 -sP
+"""PAM pre-flight PC/SC FIDO card check and GNOME-styled GTK4 PIN verifier."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import pwd
+import select
+import stat
+import subprocess
+import sys
+import threading
+import time
+from typing import Optional
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from smartcard.scard import (  # noqa: E402
+    SCARD_E_CANCELLED,
+    SCARD_E_NO_READERS_AVAILABLE,
+    SCARD_E_NO_SERVICE,
+    SCARD_E_NO_SMARTCARD,
+    SCARD_E_NOT_TRANSACTED,
+    SCARD_E_PROTO_MISMATCH,
+    SCARD_E_SERVICE_STOPPED,
+    SCARD_E_SHARING_VIOLATION,
+    SCARD_E_TIMEOUT,
+    SCARD_LEAVE_CARD,
+    SCARD_PCI_T0,
+    SCARD_PCI_T1,
+    SCARD_PROTOCOL_T0,
+    SCARD_PROTOCOL_T1,
+    SCARD_S_SUCCESS,
+    SCARD_SCOPE_USER,
+    SCARD_SHARE_SHARED,
+    SCARD_STATE_CHANGED,
+    SCARD_STATE_MUTE,
+    SCARD_STATE_PRESENT,
+    SCARD_STATE_UNAVAILABLE,
+    SCARD_STATE_UNAWARE,
+    SCARD_STATE_UNKNOWN,
+    SCARD_W_RESET_CARD,
+    SCARD_W_UNPOWERED_CARD,
+    SCardConnect,
+    SCardDisconnect,
+    SCardEstablishContext,
+    SCardGetStatusChange,
+    SCardListReaders,
+    SCardReleaseContext,
+    SCardTransmit,
+)
+
+from fido2_process_info import (  # noqa: E402
+    POLKIT_CONTEXT_PATH,
+    DialogStrings,
+    build_dialog_context,
+    detect_system_locale,
+    read_proc_comm,
+    read_proc_ruid,
+)
+
+AUTHFILE = "/etc/Yubico/u2f_keys"
+PIN_DIALOG_BIN = "/usr/local/libexec/fido2-pin-dialog"
+PAM_PIN_SERVICE = b"fido2-pin-verify"
+SELECT_FIDO_APDU = [
+    0x00, 0xA4, 0x04, 0x00, 0x08,
+    0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01,
+]
+PNP_READER_NAME = r"\\?PnP?\Notification"
+DIALOG_TIMEOUT_SECS = 30
+WAIT_CARD_TIMEOUT_SECS = 60
+MAX_PIN_ATTEMPTS = 2
+
+_TRANSIENT_CONNECT_ERRS = {
+    SCARD_W_UNPOWERED_CARD,
+    SCARD_W_RESET_CARD,
+    SCARD_E_SHARING_VIOLATION,
+    SCARD_E_NO_SMARTCARD,
+    SCARD_E_PROTO_MISMATCH,
+}
+_FATAL_PCSC_ERRS = {
+    SCARD_E_CANCELLED,
+    SCARD_E_NO_SERVICE,
+    SCARD_E_SERVICE_STOPPED,
+    SCARD_E_NO_READERS_AVAILABLE,
+}
+
+PAM_SUCCESS = 0
+PAM_BUF_ERR = 5
+PAM_CONV_ERR = 19
+PAM_PROMPT_ECHO_OFF = 1
+PAM_PROMPT_ECHO_ON = 2
+
+_SESSION_ENV_KEYS = (
+    "LANG",
+    "LC_ALL",
+    "LC_MESSAGES",
+    "LC_CTYPE",
+    "XDG_DATA_DIRS",
+    "GTK_IM_MODULE",
+    "QT_IM_MODULE",
+)
+
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_void_p), ("resp_retcode", ctypes.c_int)]
+
+
+_CONV_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _CONV_CB), ("appdata_ptr", ctypes.c_void_p)]
+
+
+def user_is_enrolled(username: str) -> bool:
+    """Return True if username has an entry in the global U2F authfile."""
+    if not os.path.isfile(AUTHFILE):
+        return False
+    prefix = f"{username}:"
+    try:
+        with open(AUTHFILE, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#") and stripped.startswith(prefix):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _reader_has_fido_card(
+    hcontext: int,
+    reader_name: str,
+    retry_powerup: bool = False,
+) -> bool:
+    """Connect to reader_name and verify SELECT FIDO AID succeeds."""
+    attempts = 6 if retry_powerup else 1
+    for idx in range(attempts):
+        hr, hcard, active_proto = SCardConnect(
+            hcontext,
+            reader_name,
+            SCARD_SHARE_SHARED,
+            SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,
+        )
+        if hr != SCARD_S_SUCCESS:
+            if retry_powerup and idx + 1 < attempts and hr in _TRANSIENT_CONNECT_ERRS:
+                time.sleep(0.1)
+                continue
+            return False
+        try:
+            pci = SCARD_PCI_T1 if active_proto == SCARD_PROTOCOL_T1 else SCARD_PCI_T0
+            hr, resp = SCardTransmit(hcard, pci, SELECT_FIDO_APDU)
+            if hr == SCARD_S_SUCCESS and len(resp) >= 2:
+                sw1, sw2 = resp[-2], resp[-1]
+                return (sw1 == 0x90 and sw2 == 0x00) or sw1 == 0x61
+            if retry_powerup and idx + 1 < attempts and hr in (
+                SCARD_W_RESET_CARD,
+                SCARD_W_UNPOWERED_CARD,
+                SCARD_E_NOT_TRANSACTED,
+            ):
+                time.sleep(0.1)
+                continue
+            return False
+        finally:
+            SCardDisconnect(hcard, SCARD_LEAVE_CARD)
+    return False
+
+
+def probe_fido_pcsc_state(
+    retry_powerup: bool = False,
+    present_is_ready: bool = False,
+) -> str:
+    """Return 'card_ready', 'waiting_card', or 'no_reader' based on PC/SC state."""
+    hresult, hcontext = SCardEstablishContext(SCARD_SCOPE_USER)
+    if hresult != SCARD_S_SUCCESS:
+        return "no_reader"
+    try:
+        hresult, readers = SCardListReaders(hcontext, [])
+        if hresult != SCARD_S_SUCCESS or not readers:
+            return "no_reader"
+
+        hresult, states = SCardGetStatusChange(
+            hcontext, 0, [(r, SCARD_STATE_UNAWARE) for r in readers]
+        )
+        if hresult != SCARD_S_SUCCESS:
+            return "no_reader"
+
+        active_readers = 0
+        for reader_name, event_state, _ in states:
+            if event_state & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE):
+                continue
+            active_readers += 1
+            if not (event_state & SCARD_STATE_PRESENT):
+                continue
+            if event_state & SCARD_STATE_MUTE:
+                continue
+            if present_is_ready:
+                return "card_ready"
+            if _reader_has_fido_card(hcontext, reader_name, retry_powerup=retry_powerup):
+                return "card_ready"
+
+        return "waiting_card" if active_readers > 0 else "no_reader"
+    except Exception:
+        return "no_reader"
+    finally:
+        SCardReleaseContext(hcontext)
+
+
+def has_fido_smartcard() -> bool:
+    """Quickly verify a powered smartcard with the FIDO applet is inserted."""
+    return probe_fido_pcsc_state() == "card_ready"
+
+
+def _watch_for_fido_card(stop_event: threading.Event, notify_w_fd: int) -> None:
+    """Block on SCardGetStatusChange until a FIDO2 card is inserted or readers vanish."""
+    outcome = "no_reader"
+    hresult, hcontext = SCardEstablishContext(SCARD_SCOPE_USER)
+    if hresult == SCARD_S_SUCCESS:
+        try:
+            while not stop_event.is_set():
+                hr, readers = SCardListReaders(hcontext, [])
+                if hr != SCARD_S_SUCCESS or not readers:
+                    outcome = "no_reader"
+                    break
+
+                reader_list = list(readers)
+                state_specs = [(r, SCARD_STATE_UNAWARE) for r in reader_list]
+                use_pnp = True
+                hr, states = SCardGetStatusChange(
+                    hcontext, 0, state_specs + [(PNP_READER_NAME, SCARD_STATE_UNAWARE)]
+                )
+                if hr != SCARD_S_SUCCESS:
+                    use_pnp = False
+                    hr, states = SCardGetStatusChange(hcontext, 0, state_specs)
+                if hr != SCARD_S_SUCCESS:
+                    outcome = "no_reader"
+                    break
+
+                cur_states: list[tuple[str, int]] = []
+                active_readers = 0
+                card_found = False
+                for idx, (rname, ev_state, _) in enumerate(states):
+                    is_pnp = use_pnp and idx == len(reader_list)
+                    cur_states.append((rname, ev_state & ~SCARD_STATE_CHANGED))
+                    if is_pnp:
+                        continue
+                    if ev_state & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE):
+                        continue
+                    active_readers += 1
+                    if (ev_state & SCARD_STATE_PRESENT) and not (ev_state & SCARD_STATE_MUTE):
+                        if _reader_has_fido_card(hcontext, rname, retry_powerup=True):
+                            card_found = True
+                            break
+
+                if card_found:
+                    outcome = "card_ready"
+                    break
+                if active_readers == 0:
+                    outcome = "no_reader"
+                    break
+
+                idle_ticks = 0
+                need_reenum = False
+                fatal_no_reader = False
+                while not stop_event.is_set() and not need_reenum:
+                    hr, new_states = SCardGetStatusChange(hcontext, 500, cur_states)
+                    if hr == SCARD_E_TIMEOUT:
+                        idle_ticks += 1
+                        if idle_ticks >= 4:
+                            idle_ticks = 0
+                            lhr, check_readers = SCardListReaders(hcontext, [])
+                            if lhr != SCARD_S_SUCCESS or not check_readers:
+                                outcome = "no_reader"
+                                fatal_no_reader = True
+                                break
+                            if list(check_readers) != reader_list:
+                                need_reenum = True
+                        continue
+                    if hr in _FATAL_PCSC_ERRS:
+                        outcome = "no_reader"
+                        fatal_no_reader = True
+                        break
+                    if hr != SCARD_S_SUCCESS:
+                        need_reenum = True
+                        break
+
+                    idle_ticks = 0
+                    next_states: list[tuple[str, int]] = []
+                    for idx, (rname, ev_state, _) in enumerate(new_states):
+                        prev_state = cur_states[idx][1] if idx < len(cur_states) else 0
+                        next_states.append((rname, ev_state & ~SCARD_STATE_CHANGED))
+                        is_pnp = use_pnp and idx == len(reader_list)
+                        if is_pnp:
+                            if ev_state & SCARD_STATE_CHANGED:
+                                need_reenum = True
+                            continue
+                        if ev_state & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE):
+                            need_reenum = True
+                            continue
+                        was_present = bool(prev_state & SCARD_STATE_PRESENT)
+                        now_present = bool(ev_state & SCARD_STATE_PRESENT)
+                        changed = bool(ev_state & SCARD_STATE_CHANGED)
+                        if now_present and not (ev_state & SCARD_STATE_MUTE) and (not was_present or changed):
+                            if _reader_has_fido_card(hcontext, rname, retry_powerup=True):
+                                card_found = True
+                                break
+                    cur_states = next_states
+                    if card_found:
+                        outcome = "card_ready"
+                        break
+
+                if card_found or outcome == "card_ready" or fatal_no_reader:
+                    break
+                if not need_reenum:
+                    break
+        except Exception:
+            outcome = "no_reader"
+        finally:
+            SCardReleaseContext(hcontext)
+
+    if not stop_event.is_set() or outcome == "card_ready":
+        try:
+            os.write(notify_w_fd, (outcome + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+
+def _watch_for_card_removal(stop_event: threading.Event, notify_w_fd: int) -> None:
+    """Block on SCardGetStatusChange until the FIDO2 card is removed or readers vanish."""
+    outcome: Optional[str] = None
+    hresult, hcontext = SCardEstablishContext(SCARD_SCOPE_USER)
+    if hresult != SCARD_S_SUCCESS:
+        outcome = "no_reader"
+    else:
+        try:
+            tracked_fido: set[str] = set()
+            while not stop_event.is_set():
+                hr, readers = SCardListReaders(hcontext, [])
+                if hr != SCARD_S_SUCCESS or not readers:
+                    outcome = "no_reader"
+                    break
+
+                reader_list = list(readers)
+                state_specs = [(r, SCARD_STATE_UNAWARE) for r in reader_list]
+                use_pnp = True
+                hr, states = SCardGetStatusChange(
+                    hcontext, 0, state_specs + [(PNP_READER_NAME, SCARD_STATE_UNAWARE)]
+                )
+                if hr != SCARD_S_SUCCESS:
+                    use_pnp = False
+                    hr, states = SCardGetStatusChange(hcontext, 0, state_specs)
+                if hr != SCARD_S_SUCCESS:
+                    outcome = "no_reader"
+                    break
+
+                cur_states: list[tuple[str, int]] = []
+                active_readers = 0
+                present_candidates: list[str] = []
+                still_tracked: set[str] = set()
+                for idx, (rname, ev_state, _) in enumerate(states):
+                    is_pnp = use_pnp and idx == len(reader_list)
+                    cur_states.append((rname, ev_state & ~SCARD_STATE_CHANGED))
+                    if is_pnp:
+                        continue
+                    if ev_state & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE):
+                        continue
+                    active_readers += 1
+                    if (ev_state & SCARD_STATE_PRESENT) and not (ev_state & SCARD_STATE_MUTE):
+                        if rname in tracked_fido:
+                            still_tracked.add(rname)
+                        else:
+                            present_candidates.append(rname)
+
+                if still_tracked:
+                    tracked_fido = still_tracked
+                else:
+                    tracked_fido = set()
+                    for rname in present_candidates:
+                        if _reader_has_fido_card(hcontext, rname, retry_powerup=True):
+                            tracked_fido.add(rname)
+                    # If a card is physically seated (e.g. momentarily unpowered/busy
+                    # right after fido2-hid-bridge closes on a wrong PIN), track the
+                    # present reader(s) rather than falsely claiming card removal.
+                    if not tracked_fido and present_candidates:
+                        tracked_fido.update(present_candidates)
+
+                if not tracked_fido:
+                    outcome = "card_removed" if active_readers > 0 else "no_reader"
+                    break
+
+                idle_ticks = 0
+                need_reenum = False
+                done_fatal = False
+                while not stop_event.is_set() and not need_reenum:
+                    hr, new_states = SCardGetStatusChange(hcontext, 500, cur_states)
+                    if hr == SCARD_E_TIMEOUT:
+                        idle_ticks += 1
+                        if idle_ticks >= 4:
+                            idle_ticks = 0
+                            lhr, check_readers = SCardListReaders(hcontext, [])
+                            if lhr != SCARD_S_SUCCESS or not check_readers:
+                                outcome = "no_reader"
+                                done_fatal = True
+                                break
+                            if list(check_readers) != reader_list:
+                                need_reenum = True
+                        continue
+                    if hr in _FATAL_PCSC_ERRS:
+                        outcome = "no_reader"
+                        done_fatal = True
+                        break
+                    if hr != SCARD_S_SUCCESS:
+                        need_reenum = True
+                        break
+
+                    idle_ticks = 0
+                    next_states: list[tuple[str, int]] = []
+                    for idx, (rname, ev_state, _) in enumerate(new_states):
+                        next_states.append((rname, ev_state & ~SCARD_STATE_CHANGED))
+                        is_pnp = use_pnp and idx == len(reader_list)
+                        if is_pnp:
+                            if ev_state & SCARD_STATE_CHANGED:
+                                need_reenum = True
+                            continue
+                        if ev_state & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE):
+                            tracked_fido.discard(rname)
+                            need_reenum = True
+                            continue
+                        if rname in tracked_fido:
+                            if not (ev_state & SCARD_STATE_PRESENT) or (ev_state & SCARD_STATE_MUTE):
+                                tracked_fido.discard(rname)
+
+                    cur_states = next_states
+                    if not tracked_fido and not need_reenum:
+                        remaining_active = 0
+                        for idx, (rname, ev_state, _) in enumerate(new_states):
+                            is_pnp = use_pnp and idx == len(reader_list)
+                            if is_pnp:
+                                continue
+                            if ev_state & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE):
+                                continue
+                            remaining_active += 1
+                            if (ev_state & SCARD_STATE_PRESENT) and not (ev_state & SCARD_STATE_MUTE):
+                                if _reader_has_fido_card(hcontext, rname, retry_powerup=False):
+                                    tracked_fido.add(rname)
+                        if not tracked_fido:
+                            outcome = "card_removed" if remaining_active > 0 else "no_reader"
+                            done_fatal = True
+                            break
+
+                if done_fatal:
+                    break
+                if not need_reenum:
+                    break
+        except Exception:
+            outcome = "no_reader"
+        finally:
+            SCardReleaseContext(hcontext)
+
+    if outcome is not None and not stop_event.is_set():
+        try:
+            os.write(notify_w_fd, (outcome + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+
+def _is_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _read_session_env_for_uid(uid: int) -> dict[str, str]:
+    """Read safe locale/XDG environment keys from the user's gnome-shell process."""
+    result: dict[str, str] = {}
+    try:
+        pids = sorted(
+            (int(name) for name in os.listdir("/proc") if name.isdigit()),
+            reverse=True,
+        )
+    except OSError:
+        return result
+
+    for pid in pids:
+        if read_proc_ruid(pid) != uid:
+            continue
+        if read_proc_comm(pid) != "gnome-shell":
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        for item in raw.split(b"\x00"):
+            if b"=" not in item:
+                continue
+            k_b, v_b = item.split(b"=", 1)
+            key = k_b.decode("utf-8", errors="replace")
+            if key in _SESSION_ENV_KEYS:
+                val = v_b.decode("utf-8", errors="replace").strip()
+                if val:
+                    result[key] = val
+        if result:
+            break
+    return result
+
+
+def find_gui_session(uid: int) -> Optional[tuple[str, str, dict[str, str]]]:
+    """Return (runtime_dir, wayland_socket_name, session_env) for GNOME Wayland."""
+    runtime_dir = f"/run/user/{uid}"
+    bus_path = os.path.join(runtime_dir, "bus")
+    if not _is_socket(bus_path):
+        return None
+
+    try:
+        entries = sorted(os.listdir(runtime_dir))
+    except OSError:
+        return None
+
+    for name in entries:
+        if name.startswith("wayland-") and not name.endswith(".lock"):
+            if _is_socket(os.path.join(runtime_dir, name)):
+                return runtime_dir, name, _read_session_env_for_uid(uid)
+    return None
+
+
+def verify_pin_with_pam(username: str, pin_bytes: bytes) -> bool:
+    """Verify the FIDO2 PIN and card signature via pam_u2f in fido2-pin-verify."""
+    libc = ctypes.CDLL("libc.so.6")
+    libpam = ctypes.CDLL("libpam.so.0")
+
+    libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    libc.calloc.restype = ctypes.c_void_p
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.free.restype = None
+    libc.strdup.argtypes = [ctypes.c_char_p]
+    libc.strdup.restype = ctypes.c_void_p
+
+    libpam.pam_start.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_PamConv),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    libpam.pam_start.restype = ctypes.c_int
+    libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_authenticate.restype = ctypes.c_int
+    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_end.restype = ctypes.c_int
+
+    prompt_answered = False
+
+    def conv_fn(num_msg, msg_ptr, resp_out, _appdata):
+        nonlocal prompt_answered
+        if num_msg <= 0:
+            return PAM_CONV_ERR
+
+        arr_addr = libc.calloc(num_msg, ctypes.sizeof(_PamResponse))
+        if not arr_addr:
+            return PAM_BUF_ERR
+        resp_arr = ctypes.cast(arr_addr, ctypes.POINTER(_PamResponse))
+
+        for i in range(num_msg):
+            style = msg_ptr[i].contents.msg_style
+            if style in (PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON):
+                if prompt_answered:
+                    for j in range(i):
+                        if resp_arr[j].resp:
+                            libc.free(resp_arr[j].resp)
+                    libc.free(arr_addr)
+                    return PAM_CONV_ERR
+                prompt_answered = True
+                dup = libc.strdup(pin_bytes)
+                if not dup:
+                    for j in range(i):
+                        if resp_arr[j].resp:
+                            libc.free(resp_arr[j].resp)
+                    libc.free(arr_addr)
+                    return PAM_BUF_ERR
+                resp_arr[i].resp = dup
+            else:
+                resp_arr[i].resp = None
+            resp_arr[i].resp_retcode = 0
+
+        resp_out[0] = arr_addr
+        return PAM_SUCCESS
+
+    cb = _CONV_CB(conv_fn)
+    conv = _PamConv(cb, None)
+    pamh = ctypes.c_void_p()
+
+    start_rc = libpam.pam_start(
+        PAM_PIN_SERVICE,
+        username.encode("utf-8"),
+        ctypes.byref(conv),
+        ctypes.byref(pamh),
+    )
+    if start_rc != PAM_SUCCESS:
+        return False
+
+    auth_rc = libpam.pam_authenticate(pamh, 0)
+    libpam.pam_end(pamh, auth_rc)
+    return auth_rc == PAM_SUCCESS
+
+
+def _read_pipe_line(fd: int, buf: bytearray, timeout_secs: float) -> Optional[bytes]:
+    """Read a single newline-terminated line from fd with a hard timeout."""
+    deadline = time.monotonic() + timeout_secs
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            return line
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        readable, _, _ = select.select([fd], [], [], remaining)
+        if not readable:
+            return None
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+
+
+def _send_dialog_cmd(proc: subprocess.Popen[bytes], payload: dict[str, object]) -> bool:
+    if proc.stdin is None:
+        return False
+    try:
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        proc.stdin.write(data)
+        proc.stdin.flush()
+        return True
+    except OSError:
+        return False
+
+
+def _launch_pin_session(
+    pw: pwd.struct_passwd,
+    runtime_dir: str,
+    wayland_display: str,
+    session_env: dict[str, str],
+    context: dict[str, object],
+) -> Optional[subprocess.Popen[bytes]]:
+    """Launch persistent fido2-pin-dialog session as the desktop user."""
+    lang = session_env.get("LANG") or detect_system_locale()
+    xdg_data_dirs = session_env.get(
+        "XDG_DATA_DIRS",
+        f"/usr/share/gnome:{pw.pw_dir}/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share/:/usr/share/",
+    )
+
+    env_args = [
+        f"HOME={pw.pw_dir}",
+        f"USER={pw.pw_name}",
+        f"LOGNAME={pw.pw_name}",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        f"XDG_RUNTIME_DIR={runtime_dir}",
+        f"WAYLAND_DISPLAY={wayland_display}",
+        f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus",
+        "XDG_CURRENT_DESKTOP=GNOME",
+        "XDG_SESSION_DESKTOP=gnome",
+        "XDG_SESSION_TYPE=wayland",
+        f"XDG_DATA_DIRS={xdg_data_dirs}",
+        f"LANG={lang}",
+        f"FIDO2_DIALOG_TIMEOUT={DIALOG_TIMEOUT_SECS}",
+        f"FIDO2_DIALOG_SERVICE={context.get('service', 'sudo')}",
+        f"FIDO2_DIALOG_CALLER={context.get('process_label', '')}",
+        f"FIDO2_DIALOG_CMD={context.get('command', '')}",
+        f"FIDO2_DIALOG_ERROR={context.get('error', '')}",
+        f"FIDO2_DIALOG_CONTEXT={json.dumps(context, ensure_ascii=False)}",
+    ]
+    for opt_key in ("LC_ALL", "LC_MESSAGES", "LC_CTYPE", "GTK_IM_MODULE"):
+        if opt_key in session_env:
+            env_args.append(f"{opt_key}={session_env[opt_key]}")
+
+    cmd = [
+        "/usr/sbin/runuser",
+        "-u",
+        pw.pw_name,
+        "--",
+        "/usr/bin/env",
+        "-i",
+        *env_args,
+        PIN_DIALOG_BIN,
+        "--session",
+    ]
+    try:
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except OSError:
+        return None
+
+
+def _wait_card_phase(
+    proc: subprocess.Popen[bytes],
+    stdout_fd: int,
+    buf: bytearray,
+    timeout_secs: float = WAIT_CARD_TIMEOUT_SECS,
+) -> bool:
+    """Wait until either a FIDO2 card is inserted or the user cancels the dialog."""
+    watch_r, watch_w = os.pipe()
+    stop_event = threading.Event()
+    watcher = threading.Thread(
+        target=_watch_for_fido_card,
+        args=(stop_event, watch_w),
+        daemon=True,
+    )
+    watcher.start()
+
+    watch_buf = bytearray()
+    deadline = time.monotonic() + timeout_secs
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _send_dialog_cmd(proc, {"status": "abort"})
+                return False
+
+            readable, _, _ = select.select([stdout_fd, watch_r], [], [], remaining)
+            if not readable:
+                _send_dialog_cmd(proc, {"status": "abort"})
+                return False
+
+            if stdout_fd in readable:
+                chunk = os.read(stdout_fd, 4096)
+                if not chunk:
+                    return False
+                buf.extend(chunk)
+                nl = buf.find(b"\n")
+                if nl != -1:
+                    raw = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    try:
+                        msg = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        return False
+                    if msg.get("action") == "cancel":
+                        return False
+                    # Unexpected message during wait phase -> abort safely
+                    return False
+
+            if watch_r in readable:
+                chunk = os.read(watch_r, 1024)
+                if not chunk:
+                    _send_dialog_cmd(proc, {"status": "abort"})
+                    return False
+                watch_buf.extend(chunk)
+                nl = watch_buf.find(b"\n")
+                if nl != -1:
+                    ev = watch_buf[:nl].decode("utf-8", errors="replace").strip()
+                    if ev == "card_ready":
+                        return _send_dialog_cmd(
+                            proc,
+                            {
+                                "status": "card_ready",
+                                "pin_timeout": DIALOG_TIMEOUT_SECS,
+                            },
+                        )
+                    _send_dialog_cmd(proc, {"status": "abort"})
+                    return False
+    finally:
+        stop_event.set()
+        watcher.join(timeout=1.0)
+        for fd in (watch_r, watch_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _parse_pin_dialog_line(raw: bytes) -> tuple[str, Optional[str]]:
+    """Parse a JSON line from fido2-pin-dialog during the PIN entry phase."""
+    try:
+        msg = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return ("cancel", None)
+    if not isinstance(msg, dict):
+        return ("cancel", None)
+    if msg.get("action") == "cancel":
+        return ("cancel", None)
+    pin_text = msg.get("pin")
+    if isinstance(pin_text, str) and pin_text:
+        return ("pin", pin_text)
+    return ("cancel", None)
+
+
+def _read_pin_or_card_removal(
+    proc: subprocess.Popen[bytes],
+    stdout_fd: int,
+    buf: bytearray,
+    timeout_secs: float,
+) -> tuple[str, Optional[str]]:
+    """Wait for PIN/cancel from dialog OR live card-removal/reader-unplug from PC/SC."""
+    nl = buf.find(b"\n")
+    if nl != -1:
+        raw = bytes(buf[:nl])
+        del buf[: nl + 1]
+        return _parse_pin_dialog_line(raw)
+
+    watch_r, watch_w = os.pipe()
+    stop_event = threading.Event()
+    watcher = threading.Thread(
+        target=_watch_for_card_removal,
+        args=(stop_event, watch_w),
+        daemon=True,
+    )
+    watcher.start()
+
+    watch_buf = bytearray()
+    deadline = time.monotonic() + timeout_secs
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ("cancel", None)
+
+            readable, _, _ = select.select([stdout_fd, watch_r], [], [], remaining)
+            if not readable:
+                return ("cancel", None)
+
+            if stdout_fd in readable:
+                chunk = os.read(stdout_fd, 4096)
+                if not chunk:
+                    return ("cancel", None)
+                buf.extend(chunk)
+                nl = buf.find(b"\n")
+                if nl != -1:
+                    raw = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    return _parse_pin_dialog_line(raw)
+
+            if watch_r in readable:
+                chunk = os.read(watch_r, 1024)
+                if not chunk:
+                    return ("cancel", None)
+                watch_buf.extend(chunk)
+                nl = watch_buf.find(b"\n")
+                if nl != -1:
+                    ev = watch_buf[:nl].decode("utf-8", errors="replace").strip()
+                    if ev == "card_removed":
+                        return ("card_removed", None)
+                    if ev == "no_reader":
+                        return ("no_reader", None)
+                    return ("cancel", None)
+    finally:
+        stop_event.set()
+        watcher.join(timeout=1.0)
+        for fd in (watch_r, watch_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def authenticate_via_gui(
+    pw: pwd.struct_passwd,
+    service: str,
+    initial_state: str = "pin",
+) -> bool:
+    """Prompt for FIDO2 card insertion (if needed) + PIN in GUI and verify via pam_u2f."""
+    gui = find_gui_session(pw.pw_uid)
+    if gui is None:
+        return False
+
+    runtime_dir, wayland_display, session_env = gui
+    lang = session_env.get("LANG") or detect_system_locale()
+    strings = DialogStrings.for_locale(lang)
+    context = build_dialog_context(
+        service=service,
+        pw=pw,
+        lang=lang,
+        polkit_context_path=POLKIT_CONTEXT_PATH,
+    )
+    context["initial_state"] = initial_state
+    context["wait_timeout"] = WAIT_CARD_TIMEOUT_SECS
+
+    proc = _launch_pin_session(
+        pw=pw,
+        runtime_dir=runtime_dir,
+        wayland_display=wayland_display,
+        session_env=session_env,
+        context=context,
+    )
+    if proc is None or proc.stdout is None:
+        return False
+
+    buf = bytearray()
+    stdout_fd = proc.stdout.fileno()
+    try:
+        state = initial_state
+        attempts_used = 0
+        max_transitions = 32
+        for _ in range(max_transitions):
+            if state == "wait_card":
+                if not _wait_card_phase(proc, stdout_fd, buf, WAIT_CARD_TIMEOUT_SECS):
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    return False
+                state = "pin"
+                continue
+
+            if state != "pin":
+                return False
+
+            ev_kind, pin_text = _read_pin_or_card_removal(
+                proc, stdout_fd, buf, DIALOG_TIMEOUT_SECS + 5
+            )
+            if ev_kind == "cancel":
+                return False
+            if ev_kind == "no_reader":
+                _send_dialog_cmd(proc, {"status": "abort"})
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                return False
+            if ev_kind == "card_removed":
+                if not _send_dialog_cmd(
+                    proc,
+                    {
+                        "status": "wait_card",
+                        "message": strings.card_removed,
+                        "wait_timeout": WAIT_CARD_TIMEOUT_SECS,
+                    },
+                ):
+                    return False
+                state = "wait_card"
+                continue
+
+            if ev_kind != "pin" or not pin_text:
+                return False
+
+            pre_state = probe_fido_pcsc_state(retry_powerup=True)
+            if pre_state == "no_reader":
+                del pin_text
+                _send_dialog_cmd(proc, {"status": "abort"})
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                return False
+            if pre_state == "waiting_card":
+                del pin_text
+                if not _send_dialog_cmd(
+                    proc,
+                    {
+                        "status": "wait_card",
+                        "message": strings.card_removed,
+                        "wait_timeout": WAIT_CARD_TIMEOUT_SECS,
+                    },
+                ):
+                    return False
+                state = "wait_card"
+                continue
+
+            pin_bytes = pin_text.encode("utf-8")
+            del pin_text
+            ok = verify_pin_with_pam(pw.pw_name, pin_bytes)
+            del pin_bytes
+
+            if ok:
+                _send_dialog_cmd(proc, {"status": "ok"})
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                return True
+
+            # After pam_u2f finishes, fido2-hid-bridge closes its pyscard connection with
+            # SCARD_UNPOWER_CARD; trust physical SCARD_STATE_PRESENT so a wrong PIN never
+            # misreports "card removed" while the card is still seated in the reader.
+            post_state = probe_fido_pcsc_state(retry_powerup=True, present_is_ready=True)
+            if post_state == "no_reader":
+                _send_dialog_cmd(proc, {"status": "abort"})
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                return False
+            if post_state == "waiting_card":
+                if not _send_dialog_cmd(
+                    proc,
+                    {
+                        "status": "wait_card",
+                        "message": strings.card_removed,
+                        "wait_timeout": WAIT_CARD_TIMEOUT_SECS,
+                    },
+                ):
+                    return False
+                state = "wait_card"
+                continue
+
+            attempts_used += 1
+            if attempts_used < MAX_PIN_ATTEMPTS:
+                if not _send_dialog_cmd(
+                    proc,
+                    {"status": "error", "message": strings.wrong_pin},
+                ):
+                    return False
+            else:
+                _send_dialog_cmd(proc, {"status": "abort"})
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                return False
+
+        _send_dialog_cmd(proc, {"status": "abort"})
+    finally:
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    return False
+
+
+def main() -> int:
+    if os.environ.get("PAM_TYPE") not in (None, "", "auth"):
+        return 1
+
+    pam_user = os.environ.get("PAM_USER", "").strip()
+    if not pam_user:
+        return 1
+    try:
+        pw = pwd.getpwnam(pam_user)
+    except KeyError:
+        return 1
+
+    if not user_is_enrolled(pam_user):
+        return 1
+
+    pcsc_state = probe_fido_pcsc_state()
+    if pcsc_state == "no_reader":
+        return 1
+
+    if "--check-only" in sys.argv[1:]:
+        return 0
+
+    # Skip remote sessions (e.g. SSH) so unattended desktop popups don't trigger.
+    if os.environ.get("PAM_RHOST", "").strip():
+        return 1
+
+    pam_service = os.environ.get("PAM_SERVICE", "sudo").strip() or "sudo"
+    initial_state = "wait_card" if pcsc_state == "waiting_card" else "pin"
+    return 0 if authenticate_via_gui(pw, pam_service, initial_state=initial_state) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

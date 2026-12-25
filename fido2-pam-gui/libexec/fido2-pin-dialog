@@ -1,0 +1,1229 @@
+#!/usr/bin/python3
+"""GNOME Shell D-Bus + GTK4/Libadwaita dialog for FIDO2 card PIN authentication."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import pwd
+import sys
+from typing import Any
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from fido2_process_info import (  # noqa: E402
+    DialogStrings,
+    detect_system_locale,
+    resolve_user_profile,
+)
+
+DEFAULT_TIMEOUT_SECS = 30
+SHELL_BUS_NAME = "org.fido2.PamPrompt"
+SHELL_OBJECT_PATH = "/org/fido2/PamPrompt"
+SHELL_IFACE_NAME = "org.fido2.PamPrompt"
+
+GNOME_MODAL_CSS = """
+window.fido-shell-window,
+window.fido-shell-window.background {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+}
+
+.fido-modal-card {
+    background-color: #36363a;
+    border-radius: 18px;
+    padding: 26px 26px 24px 26px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+    color: #ffffff;
+}
+
+.fido-title {
+    font-size: 19px;
+    font-weight: 800;
+    color: #ffffff;
+}
+
+.fido-description {
+    font-size: 14px;
+    font-weight: 400;
+    color: rgba(255, 255, 255, 0.90);
+}
+
+.fido-process-box {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+    padding: 10px 14px;
+    min-height: 44px;
+}
+
+.fido-process-name {
+    font-size: 13px;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+.fido-process-cmd {
+    font-family: monospace;
+    font-size: 11.5px;
+    color: rgba(255, 255, 255, 0.68);
+}
+
+.fido-username {
+    font-size: 15.5px;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+.fido-avatar {
+    border-radius: 999px;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+window.fido-shell-window entry.fido-pin-entry {
+    background-color: #48484c;
+    background-image: none;
+    color: #ffffff;
+    caret-color: #ffffff;
+    border-radius: 8px;
+    min-height: 40px;
+    padding: 4px 10px;
+    border: none;
+    outline: none;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+    transition: box-shadow 150ms ease, background-color 150ms ease;
+}
+
+window.fido-shell-window entry.fido-pin-entry:hover {
+    background-color: #505055;
+}
+
+window.fido-shell-window entry.fido-pin-entry:focus-within {
+    background-color: #4b4d54;
+    box-shadow: inset 0 0 0 2px rgba(120, 174, 233, 0.85);
+}
+
+window.fido-shell-window entry.fido-pin-entry.fido-error-ring {
+    box-shadow: inset 0 0 0 2px rgba(246, 97, 81, 0.88);
+}
+
+window.fido-shell-window entry.fido-pin-entry text {
+    color: #ffffff;
+}
+
+window.fido-shell-window entry.fido-pin-entry placeholder {
+    color: rgba(255, 255, 255, 0.62);
+}
+
+window.fido-shell-window entry.fido-pin-entry image {
+    color: rgba(255, 255, 255, 0.72);
+}
+
+window.fido-shell-window entry.fido-pin-entry image:hover {
+    color: #ffffff;
+}
+
+.fido-feedback-warning {
+    font-size: 12px;
+    font-weight: 500;
+    color: #cd9309;
+}
+
+.fido-feedback-error {
+    font-size: 12px;
+    font-weight: 500;
+    color: #ff7b63;
+}
+
+.fido-wait-card-box {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    padding: 14px 16px;
+}
+
+.fido-wait-card-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+.fido-wait-card-hint {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.72);
+}
+
+.fido-wait-card-notice {
+    color: #ffbe6f;
+}
+
+window.fido-shell-window button.fido-dialog-btn {
+    background-color: rgba(255, 255, 255, 0.10);
+    background-image: none;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 14px;
+    border-radius: 12px;
+    min-height: 44px;
+    padding: 8px 16px;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    transition: background-color 120ms ease;
+}
+
+window.fido-shell-window button.fido-dialog-btn:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+}
+
+window.fido-shell-window button.fido-dialog-btn:active {
+    background-color: rgba(255, 255, 255, 0.20);
+}
+
+window.fido-shell-window button.fido-dialog-btn:focus-visible {
+    box-shadow: inset 0 0 0 2px rgba(120, 174, 233, 0.85);
+}
+
+window.fido-shell-window button.fido-dialog-btn:disabled {
+    color: rgba(255, 255, 255, 0.42);
+    background-color: rgba(255, 255, 255, 0.08);
+}
+"""
+
+
+def _load_dialog_context() -> dict[str, Any]:
+    raw_json = os.environ.get("FIDO2_DIALOG_CONTEXT", "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+
+    lang = detect_system_locale()
+    strings = DialogStrings.for_locale(lang)
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        username = pw.pw_name
+        real_name, avatar_path = resolve_user_profile(pw)
+    except KeyError:
+        username = os.environ.get("USER", "user")
+        real_name = username
+        avatar_path = ""
+
+    service = os.environ.get("FIDO2_DIALOG_SERVICE", "sudo").strip() or "sudo"
+    caller = os.environ.get("FIDO2_DIALOG_CALLER", "").strip() or service
+    command = os.environ.get("FIDO2_DIALOG_CMD", "").strip() or caller
+    error_msg = os.environ.get("FIDO2_DIALOG_ERROR", "").strip()
+
+    return {
+        "service": service,
+        "lang": lang,
+        "username": username,
+        "real_name": real_name,
+        "avatar_path": avatar_path,
+        "title": strings.title,
+        "message": strings.format_run_message(command, "root", is_shell=False),
+        "app_name": caller,
+        "icon_name": "dialog-password" if service == "polkit-1" else "utilities-terminal",
+        "process_label": caller,
+        "caller_chain": "",
+        "command": command,
+        "raw_command": command,
+        "action_id": service,
+        "target_user": "root",
+        "error": error_msg,
+        "wait_card_label": strings.wait_card_label,
+        "wait_card_hint": strings.wait_card_hint,
+        "card_removed": strings.card_removed,
+        "initial_state": "pin",
+    }
+
+
+def _create_process_icon(icon_name: str, service: str) -> Gtk.Image:
+    fallback = "dialog-password" if service == "polkit-1" else "utilities-terminal"
+    img = Gtk.Image()
+    img.set_pixel_size(32)
+
+    if icon_name and os.path.isfile(icon_name):
+        try:
+            gfile = Gio.File.new_for_path(icon_name)
+            img.set_from_gicon(Gio.FileIcon.new(gfile))
+            return img
+        except Exception:
+            pass
+
+    display = Gdk.Display.get_default()
+    if display is not None and icon_name:
+        theme = Gtk.IconTheme.get_for_display(display)
+        if theme.has_icon(icon_name):
+            img.set_from_icon_name(icon_name)
+            return img
+
+    img.set_from_icon_name(fallback)
+    return img
+
+
+def _build_process_tooltip(ctx: dict[str, Any], strings: DialogStrings) -> str:
+    lines: list[str] = []
+    if strings.is_zh_hant:
+        labels = {
+            "app": "應用程式",
+            "proc": "要求程序",
+            "chain": "程序鏈",
+            "cmd": "完整指令",
+            "action": "權限動作",
+            "target": "目標身分",
+        }
+    else:
+        labels = {
+            "app": "Application",
+            "proc": "Process",
+            "chain": "Caller Chain",
+            "cmd": "Full Command",
+            "action": "Action",
+            "target": "Target User",
+        }
+
+    if ctx.get("app_name"):
+        lines.append(f"{labels['app']}: {ctx['app_name']}")
+    if ctx.get("process_label"):
+        lines.append(f"{labels['proc']}: {ctx['process_label']}")
+    if ctx.get("caller_chain"):
+        lines.append(f"{labels['chain']}: {ctx['caller_chain']}")
+    if ctx.get("raw_command") or ctx.get("command"):
+        lines.append(f"{labels['cmd']}: {ctx.get('raw_command') or ctx.get('command')}")
+    if ctx.get("action_id"):
+        lines.append(f"{labels['action']}: {ctx['action_id']}")
+    if ctx.get("target_user"):
+        lines.append(f"{labels['target']}: {ctx['target_user']}")
+    return "\n".join(lines)
+
+
+class GnomeStylePinDialogApp(Adw.Application):
+    """GTK4/Adwaita GNOME-style modal dialog supporting single-shot and persistent session."""
+
+    def __init__(self, context: dict[str, Any], timeout_secs: int, session_mode: bool = False) -> None:
+        super().__init__(flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.ctx = context
+        self.timeout_secs = max(5, timeout_secs)
+        self.session_mode = session_mode
+        self.strings = DialogStrings.for_locale(str(context.get("lang") or detect_system_locale()))
+        self.entered_pin: str | None = None
+        self.exit_code = 1
+        self._timeout_id = 0
+        self._wiggle_id = 0
+        self._stdin_stream: Gio.DataInputStream | None = None
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+
+        display = Gdk.Display.get_default()
+        if display is not None:
+            provider = Gtk.CssProvider()
+            provider.load_from_string(GNOME_MODAL_CSS)
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_USER,
+            )
+
+    def _start_wiggle(self, widget: Gtk.Widget, base_margin: int) -> None:
+        if self._wiggle_id:
+            GLib.source_remove(self._wiggle_id)
+            self._wiggle_id = 0
+
+        start_us = GLib.get_monotonic_time()
+        duration_us = 280_000
+
+        def tick() -> bool:
+            elapsed = GLib.get_monotonic_time() - start_us
+            if elapsed >= duration_us:
+                widget.set_margin_start(base_margin)
+                widget.set_margin_end(base_margin)
+                self._wiggle_id = 0
+                return GLib.SOURCE_REMOVE
+            progress = elapsed / duration_us
+            decay = 1.0 - progress
+            offset = int(round(math.sin(progress * math.pi * 6.0) * 8.0 * decay))
+            widget.set_margin_start(base_margin + offset)
+            widget.set_margin_end(base_margin - offset)
+            return GLib.SOURCE_CONTINUE
+
+        self._wiggle_id = GLib.timeout_add(16, tick)
+
+    def do_activate(self) -> None:
+        title_text = str(self.ctx.get("title") or self.strings.title)
+        message_text = str(self.ctx.get("message") or "")
+        service = str(self.ctx.get("service") or "sudo")
+        process_label = str(self.ctx.get("process_label") or service)
+        command_text = str(self.ctx.get("command") or "")
+        icon_name = str(self.ctx.get("icon_name") or "")
+        real_name = str(self.ctx.get("real_name") or self.ctx.get("username") or "user")
+        avatar_path = str(self.ctx.get("avatar_path") or "")
+        initial_error = str(self.ctx.get("error") or "")
+
+        win = Gtk.ApplicationWindow(application=self, title=title_text)
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_modal(True)
+        win.set_icon_name("dialog-password-symbolic")
+        win.add_css_class("fido-shell-window")
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.add_css_class("fido-modal-card")
+        card.set_size_request(448, -1)
+        card.set_margin_top(18)
+        card.set_margin_bottom(18)
+        card.set_margin_start(18)
+        card.set_margin_end(18)
+
+        title_label = Gtk.Label(label=title_text)
+        title_label.add_css_class("fido-title")
+        title_label.set_halign(Gtk.Align.CENTER)
+        title_label.set_justify(Gtk.Justification.CENTER)
+        title_label.set_wrap(True)
+        card.append(title_label)
+
+        if message_text:
+            desc_label = Gtk.Label(label=message_text)
+            desc_label.add_css_class("fido-description")
+            desc_label.set_halign(Gtk.Align.CENTER)
+            desc_label.set_justify(Gtk.Justification.CENTER)
+            desc_label.set_wrap(True)
+            desc_label.set_lines(4)
+            desc_label.set_ellipsize(Pango.EllipsizeMode.END)
+            desc_label.set_max_width_chars(42)
+            desc_label.set_margin_top(10)
+            card.append(desc_label)
+
+        proc_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        proc_box.add_css_class("fido-process-box")
+        proc_box.set_margin_top(16)
+        proc_box.set_valign(Gtk.Align.CENTER)
+        proc_box.set_tooltip_text(_build_process_tooltip(self.ctx, self.strings))
+
+        proc_icon = _create_process_icon(icon_name, service)
+        proc_icon.set_valign(Gtk.Align.CENTER)
+        proc_box.append(proc_icon)
+
+        proc_text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        proc_text_box.set_hexpand(True)
+        proc_text_box.set_valign(Gtk.Align.CENTER)
+
+        proc_name_lbl = Gtk.Label(label=process_label, xalign=0.0)
+        proc_name_lbl.add_css_class("fido-process-name")
+        proc_name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        proc_name_lbl.set_max_width_chars(38)
+        proc_text_box.append(proc_name_lbl)
+
+        if command_text:
+            proc_cmd_lbl = Gtk.Label(label=command_text, xalign=0.0)
+            proc_cmd_lbl.add_css_class("fido-process-cmd")
+            proc_cmd_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            proc_cmd_lbl.set_max_width_chars(44)
+            proc_text_box.append(proc_cmd_lbl)
+
+        proc_box.append(proc_text_box)
+        card.append(proc_box)
+
+        user_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        user_box.set_halign(Gtk.Align.CENTER)
+        user_box.set_margin_top(18)
+
+        avatar = Adw.Avatar(size=80, text=real_name, show_initials=True)
+        avatar.add_css_class("fido-avatar")
+        avatar.set_halign(Gtk.Align.CENTER)
+        if avatar_path and os.path.isfile(avatar_path):
+            try:
+                texture = Gdk.Texture.new_from_filename(avatar_path)
+                avatar.set_custom_image(texture)
+            except Exception:
+                pass
+        user_box.append(avatar)
+
+        user_label = Gtk.Label(label=real_name)
+        user_label.add_css_class("fido-username")
+        user_label.set_halign(Gtk.Align.CENTER)
+        user_box.append(user_label)
+        card.append(user_box)
+
+        entry_margin = 24
+        waiting_card = str(self.ctx.get("initial_state") or "pin") == "wait_card"
+        try:
+            wait_timeout_secs = max(
+                self.timeout_secs,
+                int(self.ctx.get("wait_timeout") or 60),
+            )
+        except (TypeError, ValueError):
+            wait_timeout_secs = max(self.timeout_secs, 60)
+
+        wait_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        wait_box.add_css_class("fido-wait-card-box")
+        wait_box.set_margin_top(16)
+        wait_box.set_margin_start(entry_margin)
+        wait_box.set_margin_end(entry_margin)
+
+        wait_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        wait_header.set_halign(Gtk.Align.CENTER)
+
+        wait_icon = Gtk.Image.new_from_icon_name("auth-smartcard-symbolic")
+        wait_icon.set_pixel_size(20)
+        wait_header.append(wait_icon)
+
+        wait_title = Gtk.Label(
+            label=str(self.ctx.get("wait_card_label") or self.strings.wait_card_label)
+        )
+        wait_title.add_css_class("fido-wait-card-title")
+        wait_header.append(wait_title)
+
+        wait_spinner = Gtk.Spinner()
+        wait_header.append(wait_spinner)
+        wait_box.append(wait_header)
+
+        default_wait_hint = str(self.ctx.get("wait_card_hint") or self.strings.wait_card_hint)
+        wait_hint = Gtk.Label(label=default_wait_hint)
+        wait_hint.add_css_class("fido-wait-card-hint")
+        wait_hint.set_halign(Gtk.Align.CENTER)
+        wait_hint.set_justify(Gtk.Justification.CENTER)
+        wait_hint.set_wrap(True)
+        wait_hint.set_max_width_chars(38)
+        wait_box.append(wait_hint)
+        card.append(wait_box)
+
+        pin_entry = Gtk.PasswordEntry()
+        pin_entry.add_css_class("fido-pin-entry")
+        pin_entry.set_property("placeholder-text", self.strings.pin_placeholder)
+        pin_entry.set_show_peek_icon(True)
+        pin_entry.set_margin_top(16)
+        pin_entry.set_margin_start(entry_margin)
+        pin_entry.set_margin_end(entry_margin)
+        if initial_error:
+            pin_entry.add_css_class("fido-error-ring")
+        card.append(pin_entry)
+
+        feedback_label = Gtk.Label()
+        feedback_label.set_halign(Gtk.Align.CENTER)
+        feedback_label.set_justify(Gtk.Justification.CENTER)
+        feedback_label.set_wrap(True)
+        feedback_label.set_max_width_chars(42)
+        feedback_label.set_margin_top(8)
+        card.append(feedback_label)
+
+        active_error = initial_error
+
+        def refresh_feedback() -> None:
+            if waiting_card:
+                feedback_label.set_visible(False)
+                return
+            if active_error:
+                feedback_label.set_text(active_error)
+                feedback_label.remove_css_class("fido-feedback-warning")
+                feedback_label.add_css_class("fido-feedback-error")
+                feedback_label.set_visible(True)
+                return
+
+            caps_on = False
+            display = Gdk.Display.get_default()
+            if display is not None:
+                seat = display.get_default_seat()
+                kbd = seat.get_keyboard() if seat is not None else None
+                if kbd is not None and hasattr(kbd, "get_caps_lock_state"):
+                    caps_on = bool(kbd.get_caps_lock_state())
+
+            if caps_on:
+                feedback_label.set_text(self.strings.caps_lock)
+                feedback_label.remove_css_class("fido-feedback-error")
+                feedback_label.add_css_class("fido-feedback-warning")
+                feedback_label.set_visible(True)
+            else:
+                feedback_label.set_visible(False)
+
+        display = Gdk.Display.get_default()
+        if display is not None:
+            seat = display.get_default_seat()
+            kbd = seat.get_keyboard() if seat is not None else None
+            if kbd is not None and hasattr(kbd, "get_caps_lock_state"):
+                kbd.connect("notify::caps-lock-state", lambda *_a: refresh_feedback())
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        btn_box.set_homogeneous(True)
+        btn_box.set_margin_top(18)
+
+        cancel_btn = Gtk.Button(label=self.strings.use_password)
+        cancel_btn.add_css_class("fido-dialog-btn")
+
+        ok_btn = Gtk.Button(label=self.strings.authenticate)
+        ok_btn.add_css_class("fido-dialog-btn")
+        ok_btn.set_sensitive(False)
+
+        btn_box.append(cancel_btn)
+        btn_box.append(ok_btn)
+        card.append(btn_box)
+
+        handle = Gtk.WindowHandle()
+        handle.set_child(card)
+        win.set_child(handle)
+
+        awaiting_verify = False
+        closed_done = False
+        stdin_read_pending = False
+
+        def clear_timeout() -> None:
+            if self._timeout_id:
+                GLib.source_remove(self._timeout_id)
+                self._timeout_id = 0
+
+        def arm_timeout(seconds: int | None = None) -> None:
+            clear_timeout()
+            secs = max(5, int(seconds)) if seconds is not None else self.timeout_secs
+            self._timeout_id = GLib.timeout_add_seconds(secs, cancel)
+
+        def apply_mode_ui() -> None:
+            if waiting_card:
+                wait_box.set_visible(True)
+                wait_spinner.start()
+                pin_entry.set_visible(False)
+                ok_btn.set_visible(False)
+                refresh_feedback()
+            else:
+                wait_spinner.stop()
+                wait_box.set_visible(False)
+                pin_entry.set_visible(True)
+                pin_entry.set_sensitive(True)
+                ok_btn.set_visible(True)
+                ok_btn.set_sensitive(len(pin_entry.get_text()) > 0 and not awaiting_verify)
+                refresh_feedback()
+
+        def ensure_stdin_read() -> None:
+            nonlocal stdin_read_pending
+            if not self.session_mode or closed_done or stdin_read_pending:
+                return
+            if self._stdin_stream is None:
+                self._stdin_stream = Gio.DataInputStream.new(
+                    Gio.UnixInputStream.new(0, False)
+                )
+            stdin_read_pending = True
+            self._stdin_stream.read_line_async(
+                GLib.PRIORITY_DEFAULT,
+                None,
+                handle_session_reply,
+            )
+
+        def cancel(*_args: object) -> None:
+            nonlocal closed_done
+            if closed_done:
+                return
+            closed_done = True
+            clear_timeout()
+            wait_spinner.stop()
+            self.entered_pin = None
+            self.exit_code = 1
+            if self.session_mode:
+                try:
+                    sys.stdout.write(json.dumps({"action": "cancel"}) + "\n")
+                    sys.stdout.flush()
+                except OSError:
+                    pass
+            self.quit()
+
+        def handle_session_reply(stream: Gio.DataInputStream, res: Gio.AsyncResult) -> None:
+            nonlocal awaiting_verify, active_error, closed_done, waiting_card, stdin_read_pending
+            stdin_read_pending = False
+            try:
+                line_bytes, _length = stream.read_line_finish(res)
+            except Exception:
+                line_bytes = None
+
+            if closed_done:
+                return
+            if not line_bytes:
+                if waiting_card or awaiting_verify:
+                    cancel()
+                return
+
+            try:
+                msg = json.loads(line_bytes.decode("utf-8", errors="replace"))
+            except ValueError:
+                cancel()
+                return
+
+            status = msg.get("status")
+            if status == "card_ready":
+                waiting_card = False
+                awaiting_verify = False
+                wait_hint.remove_css_class("fido-wait-card-notice")
+                wait_hint.set_text(default_wait_hint)
+                pin_timeout = msg.get("pin_timeout")
+                try:
+                    pin_secs = int(pin_timeout) if pin_timeout is not None else self.timeout_secs
+                except (TypeError, ValueError):
+                    pin_secs = self.timeout_secs
+                self.timeout_secs = max(5, pin_secs)
+                apply_mode_ui()
+                pin_entry.grab_focus()
+                arm_timeout(self.timeout_secs)
+                ensure_stdin_read()
+                return
+
+            if status == "wait_card":
+                waiting_card = True
+                awaiting_verify = False
+                active_error = ""
+                pin_entry.set_text("")
+                pin_entry.remove_css_class("fido-error-ring")
+                notice = str(msg.get("message") or "")
+                if notice:
+                    wait_hint.set_text(notice)
+                    wait_hint.add_css_class("fido-wait-card-notice")
+                else:
+                    wait_hint.set_text(default_wait_hint)
+                    wait_hint.remove_css_class("fido-wait-card-notice")
+                wt = msg.get("wait_timeout")
+                try:
+                    wt_secs = max(5, int(wt)) if wt is not None else wait_timeout_secs
+                except (TypeError, ValueError):
+                    wt_secs = wait_timeout_secs
+                apply_mode_ui()
+                arm_timeout(wt_secs)
+                ensure_stdin_read()
+                return
+
+            if status == "ok":
+                closed_done = True
+                clear_timeout()
+                wait_spinner.stop()
+                self.exit_code = 0
+                self.quit()
+                return
+
+            if status == "error":
+                awaiting_verify = False
+                active_error = str(msg.get("message") or self.strings.wrong_pin)
+                pin_entry.add_css_class("fido-error-ring")
+                pin_entry.set_text("")
+                pin_entry.set_sensitive(True)
+                ok_btn.set_sensitive(False)
+                refresh_feedback()
+                pin_entry.grab_focus()
+                arm_timeout(self.timeout_secs)
+                self._start_wiggle(pin_entry, entry_margin)
+                ensure_stdin_read()
+                return
+
+            closed_done = True
+            clear_timeout()
+            wait_spinner.stop()
+            self.exit_code = 1
+            self.quit()
+
+        def submit(*_args: object) -> None:
+            nonlocal awaiting_verify
+            if waiting_card or awaiting_verify or closed_done:
+                return
+            text = pin_entry.get_text()
+            if not text:
+                return
+            if not self.session_mode:
+                self.entered_pin = text
+                self.exit_code = 0
+                self.quit()
+                return
+
+            awaiting_verify = True
+            clear_timeout()
+            pin_entry.set_sensitive(False)
+            ok_btn.set_sensitive(False)
+            try:
+                sys.stdout.write(json.dumps({"pin": text}) + "\n")
+                sys.stdout.flush()
+            except OSError:
+                cancel()
+                return
+
+            ensure_stdin_read()
+
+        def on_changed(editable: Gtk.Editable) -> None:
+            nonlocal active_error
+            if active_error and editable.get_text():
+                active_error = ""
+                pin_entry.remove_css_class("fido-error-ring")
+                refresh_feedback()
+            if not waiting_card and not awaiting_verify:
+                ok_btn.set_sensitive(len(editable.get_text()) > 0)
+
+        pin_entry.connect("changed", on_changed)
+        pin_entry.connect("activate", submit)
+        ok_btn.connect("clicked", submit)
+        cancel_btn.connect("clicked", cancel)
+        win.connect("close-request", lambda *_a: (cancel(), False)[1])
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect(
+            "key-pressed",
+            lambda _ctrl, keyval, _kc, _state: (cancel(), True)[1]
+            if keyval == Gdk.KEY_Escape
+            else False,
+        )
+        win.add_controller(key_ctrl)
+
+        apply_mode_ui()
+        arm_timeout(wait_timeout_secs if waiting_card else self.timeout_secs)
+        win.present()
+        if self.session_mode:
+            ensure_stdin_read()
+        if not waiting_card:
+            pin_entry.grab_focus()
+            if initial_error:
+                self._start_wiggle(pin_entry, entry_margin)
+
+
+def _open_session_bus(bus_address: str = "") -> Gio.DBusConnection | None:
+    try:
+        if bus_address:
+            return Gio.DBusConnection.new_for_address_sync(
+                bus_address,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None,
+                None,
+            )
+        return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except Exception:
+        return None
+
+
+def _shell_supports_wait_card(conn: Gio.DBusConnection) -> bool:
+    try:
+        xml_str = conn.call_sync(
+            SHELL_BUS_NAME,
+            SHELL_OBJECT_PATH,
+            "org.freedesktop.DBus.Introspectable",
+            "Introspect",
+            None,
+            GLib.VariantType("(s)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            500,
+            None,
+        ).unpack()[0]
+        xml_text = str(xml_str)
+        return "SetCardReady" in xml_text and "SetWaitingCard" in xml_text
+    except Exception:
+        return False
+
+
+def _start_shell_prompt(
+    conn: Gio.DBusConnection,
+    context: dict[str, Any],
+    timeout_secs: int,
+) -> str | None:
+    try:
+        has_owner = conn.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            GLib.Variant("(s)", (SHELL_BUS_NAME,)),
+            GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NONE,
+            500,
+            None,
+        ).unpack()[0]
+        if not has_owner:
+            return None
+
+        if context.get("initial_state") == "wait_card" and not _shell_supports_wait_card(conn):
+            return None
+
+        prompt_id = conn.call_sync(
+            SHELL_BUS_NAME,
+            SHELL_OBJECT_PATH,
+            SHELL_IFACE_NAME,
+            "StartPrompt",
+            GLib.Variant(
+                "(su)",
+                (json.dumps(context, ensure_ascii=False), max(5, timeout_secs)),
+            ),
+            GLib.VariantType("(s)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2000,
+            None,
+        ).unpack()[0]
+        return str(prompt_id) if prompt_id else None
+    except Exception:
+        return None
+
+
+def _finish_shell_attempt(
+    conn: Gio.DBusConnection,
+    prompt_id: str,
+    ok: bool,
+    err_msg: str = "",
+) -> bool:
+    return bool(
+        conn.call_sync(
+            SHELL_BUS_NAME,
+            SHELL_OBJECT_PATH,
+            SHELL_IFACE_NAME,
+            "FinishAttempt",
+            GLib.Variant("(sbs)", (prompt_id, ok, err_msg)),
+            GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2000,
+            None,
+        ).unpack()[0]
+    )
+
+
+def _cancel_shell_prompt(conn: Gio.DBusConnection, prompt_id: str) -> None:
+    try:
+        conn.call_sync(
+            SHELL_BUS_NAME,
+            SHELL_OBJECT_PATH,
+            SHELL_IFACE_NAME,
+            "CancelPrompt",
+            GLib.Variant("(s)", (prompt_id,)),
+            GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            1000,
+            None,
+        )
+    except Exception:
+        pass
+
+
+def run_shell_session(
+    context: dict[str, Any],
+    timeout_secs: int,
+    session_mode: bool,
+    bus_address: str = "",
+) -> int | None:
+    """Run single-shot, card-wait, or persistent retry loop via the GNOME Shell extension.
+
+    Returns exit code (0/1) if the extension handled the prompt, or None if the
+    extension is unavailable (or lacks SetCardReady for wait_card mode) so GTK4
+    fallback should run.
+    """
+    if os.environ.get("FIDO2_DIALOG_NO_SHELL") == "1":
+        return None
+
+    conn = _open_session_bus(bus_address)
+    if conn is None:
+        return None
+
+    waiting_card = str(context.get("initial_state") or "pin") == "wait_card"
+    try:
+        wait_timeout = max(timeout_secs, int(context.get("wait_timeout") or 60))
+    except (TypeError, ValueError):
+        wait_timeout = max(timeout_secs, 60)
+
+    start_timeout = wait_timeout if waiting_card else timeout_secs
+    prompt_id = _start_shell_prompt(conn, context, start_timeout)
+    if not prompt_id:
+        return None
+
+    loop = GLib.MainLoop()
+    state: dict[str, Any] = {
+        "rc": 1,
+        "done": False,
+        "waiting_card": waiting_card,
+        "awaiting_verify": False,
+        "stdin_eof": False,
+        "stdin_buf": bytearray(),
+        "stdin_watch_id": 0,
+        "cancellable": Gio.Cancellable(),
+    }
+
+    def stop_loop(rc: int) -> None:
+        if state["done"]:
+            return
+        state["done"] = True
+        state["rc"] = rc
+        if state["stdin_watch_id"]:
+            GLib.source_remove(state["stdin_watch_id"])
+            state["stdin_watch_id"] = 0
+        try:
+            state["cancellable"].cancel()
+        except Exception:
+            pass
+        if loop.is_running():
+            loop.quit()
+
+    def start_await_pin() -> None:
+        if state["done"]:
+            return
+        call_timeout_ms = (
+            (wait_timeout + timeout_secs + 15)
+            if (session_mode or state["waiting_card"])
+            else (max(5, timeout_secs) + 10)
+        ) * 1000
+        conn.call(
+            SHELL_BUS_NAME,
+            SHELL_OBJECT_PATH,
+            SHELL_IFACE_NAME,
+            "AwaitPin",
+            GLib.Variant("(s)", (prompt_id,)),
+            GLib.VariantType("(bs)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            call_timeout_ms,
+            state["cancellable"],
+            on_await_pin_done,
+        )
+
+    def handle_stdin_message(reply: dict[str, Any]) -> None:
+        if state["done"]:
+            return
+        status = reply.get("status")
+        if status == "card_ready":
+            state["waiting_card"] = False
+            pin_secs = timeout_secs
+            if reply.get("pin_timeout") is not None:
+                try:
+                    pin_secs = max(5, int(reply["pin_timeout"]))
+                except (TypeError, ValueError):
+                    pin_secs = timeout_secs
+            try:
+                conn.call_sync(
+                    SHELL_BUS_NAME,
+                    SHELL_OBJECT_PATH,
+                    SHELL_IFACE_NAME,
+                    "SetCardReady",
+                    GLib.Variant("(su)", (prompt_id, pin_secs)),
+                    GLib.VariantType("(b)"),
+                    Gio.DBusCallFlags.NO_AUTO_START,
+                    2000,
+                    None,
+                )
+            except Exception:
+                _cancel_shell_prompt(conn, prompt_id)
+                stop_loop(1)
+            return
+
+        if status == "wait_card":
+            state["waiting_card"] = True
+            notice = str(reply.get("message") or "")
+            wait_secs = wait_timeout
+            if reply.get("wait_timeout") is not None:
+                try:
+                    wait_secs = max(5, int(reply["wait_timeout"]))
+                except (TypeError, ValueError):
+                    wait_secs = wait_timeout
+            try:
+                conn.call_sync(
+                    SHELL_BUS_NAME,
+                    SHELL_OBJECT_PATH,
+                    SHELL_IFACE_NAME,
+                    "SetWaitingCard",
+                    GLib.Variant("(ssu)", (prompt_id, notice, wait_secs)),
+                    GLib.VariantType("(b)"),
+                    Gio.DBusCallFlags.NO_AUTO_START,
+                    2000,
+                    None,
+                )
+            except Exception:
+                _cancel_shell_prompt(conn, prompt_id)
+                stop_loop(1)
+                return
+            if state["awaiting_verify"]:
+                state["awaiting_verify"] = False
+                start_await_pin()
+            return
+
+        if status == "ok":
+            try:
+                _finish_shell_attempt(conn, prompt_id, True, "")
+            except Exception:
+                pass
+            stop_loop(0)
+            return
+
+        if status == "error":
+            state["awaiting_verify"] = False
+            err_msg = str(reply.get("message") or "Incorrect passkey PIN.")
+            try:
+                done = _finish_shell_attempt(conn, prompt_id, False, err_msg)
+            except Exception:
+                stop_loop(1)
+                return
+            if done:
+                stop_loop(1)
+                return
+            start_await_pin()
+            return
+
+        try:
+            if state["awaiting_verify"]:
+                _finish_shell_attempt(conn, prompt_id, False, "")
+            else:
+                _cancel_shell_prompt(conn, prompt_id)
+        except Exception:
+            pass
+        stop_loop(1)
+
+    def on_stdin_ready(fd: int, condition: GLib.IOCondition) -> bool:
+        if state["done"]:
+            state["stdin_watch_id"] = 0
+            return GLib.SOURCE_REMOVE
+
+        if condition & GLib.IO_IN:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                chunk = b""
+            if chunk:
+                state["stdin_buf"].extend(chunk)
+                while True:
+                    nl = state["stdin_buf"].find(b"\n")
+                    if nl == -1:
+                        break
+                    raw = bytes(state["stdin_buf"][:nl])
+                    del state["stdin_buf"][: nl + 1]
+                    try:
+                        reply = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        reply = {"status": "abort"}
+                    handle_stdin_message(reply)
+                    if state["done"]:
+                        state["stdin_watch_id"] = 0
+                        return GLib.SOURCE_REMOVE
+                return GLib.SOURCE_CONTINUE
+
+            # EOF on stdin
+            state["stdin_eof"] = True
+            state["stdin_watch_id"] = 0
+            if state["waiting_card"] or state["awaiting_verify"]:
+                try:
+                    if state["awaiting_verify"]:
+                        _finish_shell_attempt(conn, prompt_id, False, "")
+                    else:
+                        _cancel_shell_prompt(conn, prompt_id)
+                except Exception:
+                    pass
+                stop_loop(1)
+            return GLib.SOURCE_REMOVE
+
+        if condition & (GLib.IO_HUP | GLib.IO_ERR):
+            state["stdin_eof"] = True
+            state["stdin_watch_id"] = 0
+            if state["waiting_card"] or state["awaiting_verify"]:
+                try:
+                    if state["awaiting_verify"]:
+                        _finish_shell_attempt(conn, prompt_id, False, "")
+                    else:
+                        _cancel_shell_prompt(conn, prompt_id)
+                except Exception:
+                    pass
+                stop_loop(1)
+            return GLib.SOURCE_REMOVE
+
+        return GLib.SOURCE_CONTINUE
+
+    def on_await_pin_done(source: Gio.DBusConnection, res: Gio.AsyncResult) -> None:
+        if state["done"]:
+            return
+        try:
+            accepted, pin = source.call_finish(res).unpack()
+        except Exception:
+            if not state["done"]:
+                _cancel_shell_prompt(conn, prompt_id)
+                stop_loop(1)
+            return
+
+        if not accepted or not pin:
+            if session_mode:
+                try:
+                    sys.stdout.write(json.dumps({"action": "cancel"}) + "\n")
+                    sys.stdout.flush()
+                except OSError:
+                    pass
+            stop_loop(1)
+            return
+
+        if not session_mode:
+            try:
+                _finish_shell_attempt(conn, prompt_id, True, "")
+            except Exception:
+                pass
+            sys.stdout.write(str(pin))
+            sys.stdout.flush()
+            stop_loop(0)
+            return
+
+        state["awaiting_verify"] = True
+        try:
+            sys.stdout.write(json.dumps({"pin": str(pin)}) + "\n")
+            sys.stdout.flush()
+        except OSError:
+            _cancel_shell_prompt(conn, prompt_id)
+            stop_loop(1)
+            return
+
+        if state["stdin_eof"]:
+            try:
+                _finish_shell_attempt(conn, prompt_id, False, "")
+            except Exception:
+                pass
+            stop_loop(1)
+
+    try:
+        if session_mode:
+            state["stdin_watch_id"] = GLib.io_add_watch(
+                0,
+                GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                on_stdin_ready,
+            )
+        start_await_pin()
+        loop.run()
+        return int(state["rc"])
+    except Exception:
+        _cancel_shell_prompt(conn, prompt_id)
+        return 1
+
+
+def main() -> int:
+    session_mode = "--session" in sys.argv[1:]
+    try:
+        timeout_secs = int(os.environ.get("FIDO2_DIALOG_TIMEOUT", DEFAULT_TIMEOUT_SECS))
+    except ValueError:
+        timeout_secs = DEFAULT_TIMEOUT_SECS
+
+    context = _load_dialog_context()
+    shell_rc = run_shell_session(context, timeout_secs, session_mode=session_mode)
+    if shell_rc is not None:
+        return shell_rc
+
+    app = GnomeStylePinDialogApp(
+        context=context,
+        timeout_secs=timeout_secs,
+        session_mode=session_mode,
+    )
+    app.run([])
+    if app._timeout_id:
+        GLib.source_remove(app._timeout_id)
+    if app._wiggle_id:
+        GLib.source_remove(app._wiggle_id)
+
+    if session_mode:
+        return app.exit_code
+
+    if app.entered_pin is None:
+        return 1
+
+    sys.stdout.write(app.entered_pin)
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

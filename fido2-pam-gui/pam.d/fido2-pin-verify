@@ -1,0 +1,4 @@
+#%PAM-1.0
+
+auth    required    pam_u2f.so authfile=/etc/Yubico/u2f_keys pinverification=1
+account required    pam_permit.so

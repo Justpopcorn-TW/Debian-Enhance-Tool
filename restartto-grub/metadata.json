@@ -1,0 +1,16 @@
+{
+  "description": "Adds a menu item to restart to GRUB boot entries via grub-reboot (preserving the GRUB boot route) or UEFI",
+  "name": "Restart To (GRUB)",
+  "settings-schema": "org.gnome.shell.extensions.restartto-grub",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "uuid": "restartto-grub@local",
+  "version": 1
+}

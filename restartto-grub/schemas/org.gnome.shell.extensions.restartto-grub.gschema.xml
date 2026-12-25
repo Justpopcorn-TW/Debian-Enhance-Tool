@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Derived from org.gnome.shell.extensions.restartto.gschema.xml in "Restart To"
+  (https://github.com/tiagoporsch/restartto) by Tiago Porsch.
+  Modified by Justpopcorn-TW on 2026-12-16: renamed schema to restartto-grub,
+  updated default blacklist, and added show-submenu-entries and cached-entries.
+  SPDX-License-Identifier: GPL-2.0-or-later
+-->
+<schemalist>
+  <schema id="org.gnome.shell.extensions.restartto-grub" path="/org/gnome/shell/extensions/restartto-grub/">
+    <key name="blacklist" type="as">
+      <default>['UEFI Firmware Settings']</default>
+      <summary>Blacklist</summary>
+      <description>Which entries to hide from the Restart To menu</description>
+    </key>
+    <key name="show-submenu-entries" type="b">
+      <default>false</default>
+      <summary>Show submenu entries</summary>
+      <description>Whether to show entries inside GRUB submenus (such as older kernels and recovery modes)</description>
+    </key>
+    <key name="cached-entries" type="s">
+      <default>''</default>
+      <summary>Cached GRUB entries</summary>
+      <description>JSON list of GRUB entries cached from grub.cfg</description>
+    </key>
+  </schema>
+</schemalist>

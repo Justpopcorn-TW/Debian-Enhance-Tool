@@ -1,0 +1,12 @@
+[Unit]
+Description=Acer Lid Watcher (Touchpad PTP Re-init & Display PowerSave)
+After=dbus.service systemd-logind.service upower.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/sbin/acer-lid-watcher.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
