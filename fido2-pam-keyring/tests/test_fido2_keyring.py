@@ -1210,6 +1210,992 @@ sys.exit(13)
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
+    def test_non_interactive_biometric_touch_direct_success_and_pin_fallback(self) -> None:
+        expected_secret = "BioTouchKeyringSecret-2026!"
+
+        # 1. Direct non-interactive touch/biometric success (no PIN prompt asked!)
+        for mode in ("biometric", "touch"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmpdir:
+                capture_file, state_dir = self._setup_mock_env(
+                    tmpdir,
+                    f"""
+import sys
+if "--non-interactive" in sys.argv:
+    sys.stdout.buffer.write({expected_secret!r}.encode("utf-8"))
+    sys.exit(0)
+sys.exit(10)
+""",
+                )
+                with open(
+                    os.path.join(state_dir, f"{self.current_user}.json"), "w", encoding="utf-8"
+                ) as f:
+                    f.write(
+                        '{"version": 1, "credentials": [{"auth_mode": "' + mode + '"}]}\n'
+                    )
+
+                auth_rc, cred_rc, prompts, msgs = self._run_pam_stack_dynamic(
+                    tmpdir,
+                    "gdm-sim",
+                    self.current_user,
+                    lambda _text, _idx: None,
+                    lang="zh_TW.UTF-8",
+                )
+                self.assertEqual(auth_rc, PAM_SUCCESS)
+                self.assertEqual(cred_rc, PAM_SUCCESS)
+                self.assertEqual(prompts, [])
+                self.assertEqual(
+                    msgs,
+                    [(PAM_TEXT_INFO, "請觸碰實體通行密鑰（或指紋）進行驗證...")],
+                )
+                with open(capture_file, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), expected_secret)
+
+        # 2. Non-interactive UV fallback (exit 14 HELPER_EXIT_NEED_PIN) -> prompts for PIN in same session & succeeds!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            calls_log = os.path.join(tmpdir, "helper_calls.log")
+            capture_file, state_dir = self._setup_mock_env(
+                tmpdir,
+                f"""
+import sys
+with open({calls_log!r}, "a", encoding="utf-8") as lf:
+    lf.write(" ".join(sys.argv[1:]) + "\\n")
+if "--non-interactive" in sys.argv:
+    sys.exit(14)
+pin = sys.stdin.read()
+if pin == "864209":
+    sys.stdout.buffer.write({expected_secret!r}.encode("utf-8"))
+    sys.exit(0)
+sys.exit(10)
+""",
+            )
+            with open(
+                os.path.join(state_dir, f"{self.current_user}.json"), "w", encoding="utf-8"
+            ) as f:
+                f.write('{"version": 1, "auth_mode": "biometric"}\n')
+
+            auth_rc, cred_rc, prompts, msgs = self._run_pam_stack_dynamic(
+                tmpdir,
+                "gdm-sim",
+                self.current_user,
+                lambda _text, _idx: "864209",
+                lang="en_US.UTF-8",
+            )
+            self.assertEqual(auth_rc, PAM_SUCCESS)
+            self.assertEqual(cred_rc, PAM_SUCCESS)
+            self.assertEqual(prompts, ["Passkey PIN: "])
+            self.assertEqual(
+                msgs,
+                [(PAM_TEXT_INFO, "Touch your physical passkey (or fingerprint) to authenticate...")],
+            )
+            with open(capture_file, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), expected_secret)
+            with open(calls_log, "r", encoding="utf-8") as lf:
+                lines = lf.read().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("--non-interactive", lines[0])
+            self.assertNotIn("--non-interactive", lines[1])
+
+    def test_helper_exits_14_on_non_interactive_uv_or_pin_required(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+
+        helper_script = os.path.join(LIBEXEC_DIR, "fido2-keyring-helper")
+        loader = importlib.machinery.SourceFileLoader("fido2_keyring_helper_uv_mod", helper_script)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        helper_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(helper_mod)
+
+        self.assertEqual(helper_mod.EXIT_NEED_PIN, 14)
+        for exc in (
+            klib.PinRequiredError("need pin"),
+            klib.UvInvalidError(retries_remaining=2),
+            klib.UvBlockedError("uv blocked"),
+        ):
+            with mock.patch.object(helper_mod, "verify_and_unwrap_for_user", side_effect=exc):
+                rc = helper_mod.main(["verify", "--non-interactive", "--user", self.current_user])
+                self.assertEqual(rc, 14, msg=f"Expected exit 14 for {type(exc).__name__}")
+
+    def test_usb_hid_sysfs_probing_in_card_wait_and_pam_module(self) -> None:
+        import shutil
+
+        fido_rdesc = bytes(
+            [
+                0x06, 0xD0, 0xF1,  # Usage Page (FIDO Alliance 0xF1D0)
+                0x09, 0x01,        # Usage (CTAPHID 0x01)
+                0xA1, 0x01,        # Collection (Application)
+                0xC0,              # End Collection
+            ]
+        )
+        kbd_rdesc = bytes([0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0])
+        wait_bin = os.path.join(PROJECT_DIR, "fido2-card-wait")
+
+        def write_hidraw_node(root: str, name: str, vid: int, pid: int, hid_name: str, rdesc: bytes) -> str:
+            dev_dir = os.path.join(root, name, "device")
+            os.makedirs(dev_dir, exist_ok=True)
+            with open(os.path.join(dev_dir, "uevent"), "w", encoding="utf-8") as uf:
+                uf.write(
+                    f"DRIVER=hid-generic\n"
+                    f"HID_ID=0003:{vid:08X}:{pid:08X}\n"
+                    f"HID_NAME={hid_name}\n"
+                )
+            with open(os.path.join(dev_dir, "report_descriptor"), "wb") as rf:
+                rf.write(rdesc)
+            return os.path.join(root, name)
+
+        isolated_env = dict(os.environ)
+        isolated_env["PCSCLITE_CSOCK_NAME"] = "/tmp/fido2-test-nonexistent-pcscd.comm"
+
+        with tempfile.TemporaryDirectory(prefix="fido2-hidraw-sysfs-") as tmpdir:
+            sysfs_dir = os.path.join(tmpdir, "sysfs")
+            os.makedirs(sysfs_dir, exist_ok=True)
+
+            # Populate virtual bridge 0x9999:0x9999 (with FIDO descriptor) + USB keyboard
+            write_hidraw_node(sysfs_dir, "hidraw0", 0x9999, 0x9999, "FIDO2 Virtual USB Device", fido_rdesc)
+            write_hidraw_node(sysfs_dir, "hidraw1", 0x046D, 0xC31C, "USB Keyboard", kbd_rdesc)
+
+            self.assertEqual(klib.list_physical_fido_hid_descriptors(sysfs_dir), [])
+            res_bridge_only = subprocess.run(
+                [wait_bin, "--check-only", "--hidraw-sysfs", sysfs_dir],
+                env=isolated_env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res_bridge_only.returncode, 2)
+
+            # Set up PAM stack using hidraw_sysfs=<sysfs_dir> (no skip_pcsc)
+            state_dir = os.path.join(tmpdir, "state")
+            os.makedirs(state_dir, mode=0o700, exist_ok=True)
+            with open(os.path.join(state_dir, f"{self.current_user}.json"), "w", encoding="utf-8") as f:
+                f.write('{"version": 1}\n')
+
+            expected_secret = "UsbHidDirectSecret!"
+            helper_path = os.path.join(tmpdir, "usb-helper.py")
+            arg_capture = os.path.join(tmpdir, "helper_argv.txt")
+            with open(helper_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/python3\n"
+                    "import sys\n"
+                    f"open({arg_capture!r}, 'w', encoding='utf-8').write(' '.join(sys.argv[1:]))\n"
+                    "pin = sys.stdin.read()\n"
+                    "if pin == '112233':\n"
+                    f"    sys.stdout.buffer.write({expected_secret!r}.encode('utf-8'))\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(10)\n"
+                )
+            os.chmod(helper_path, 0o755)
+
+            capture_file = os.path.join(tmpdir, "captured_usb_authtok.txt")
+            mock_common = os.path.join(tmpdir, "mock-common-auth")
+            with open(mock_common, "w", encoding="utf-8") as f:
+                f.write(f"#%PAM-1.0\nauth required {self.probe_so} fallback_pw CorrectLinuxPassword123!\n")
+            with open(os.path.join(tmpdir, "gdm-usb-sim"), "w", encoding="utf-8") as f:
+                f.write(
+                    f"#%PAM-1.0\n"
+                    f"auth [success=1 auth_err=die default=ignore] {self.pam_mod_so} "
+                    f"hidraw_sysfs={sysfs_dir} helper={helper_path} state_dir={state_dir}\n"
+                    f"auth substack {mock_common}\n"
+                    f"auth optional {self.probe_so} capture_authtok {capture_file}\n"
+                    f"account required pam_permit.so\n"
+                )
+
+            old_sock = os.environ.get("PCSCLITE_CSOCK_NAME")
+            os.environ["PCSCLITE_CSOCK_NAME"] = "/tmp/fido2-test-nonexistent-pcscd.comm"
+            try:
+                # Virtual bridge only -> PAM_IGNORE -> goes straight to Password:
+                auth_rc, _, prompts, _ = self._run_pam_stack(
+                    tmpdir, "gdm-usb-sim", self.current_user, ["CorrectLinuxPassword123!"], lang="en_US.UTF-8"
+                )
+                self.assertEqual(auth_rc, PAM_SUCCESS)
+                self.assertEqual(prompts, ["Password: "])
+
+                # Add physical USB-HID FIDO2 device (0x1050:0x0407)
+                phys_node = write_hidraw_node(
+                    sysfs_dir, "hidraw2", 0x1050, 0x0407, "Yubico YubiKey FIDO", fido_rdesc
+                )
+                found = klib.list_physical_fido_hid_descriptors(sysfs_dir)
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0]["hidraw"], "hidraw2")
+                self.assertEqual((found[0]["vid"], found[0]["pid"]), (0x1050, 0x0407))
+
+                res_phys = subprocess.run(
+                    [wait_bin, "--check-only", "--hidraw-sysfs", sysfs_dir],
+                    env=isolated_env,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(res_phys.returncode, 0)
+
+                # PAM module sees CARD_READY from hidraw_sysfs and forwards --hidraw-sysfs to helper
+                auth_rc2, cred_rc2, prompts2, _ = self._run_pam_stack(
+                    tmpdir, "gdm-usb-sim", self.current_user, ["112233"], lang="en_US.UTF-8"
+                )
+                self.assertEqual(auth_rc2, PAM_SUCCESS)
+                self.assertEqual(cred_rc2, PAM_SUCCESS)
+                self.assertEqual(prompts2, ["Passkey PIN: "])
+                with open(capture_file, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), expected_secret)
+                with open(arg_capture, "r", encoding="utf-8") as f:
+                    self.assertIn(f"--hidraw-sysfs {sysfs_dir}", f.read())
+            finally:
+                if old_sock is None:
+                    os.environ.pop("PCSCLITE_CSOCK_NAME", None)
+                else:
+                    os.environ["PCSCLITE_CSOCK_NAME"] = old_sock
+
+            # fido2-card-wait --watch-remove --hidraw-sysfs <sysfs_dir>: immediate exit on removal!
+            watch_proc = subprocess.Popen(
+                [wait_bin, "--watch-remove", "--timeout", "8", "--hidraw-sysfs", sysfs_dir],
+                env=isolated_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                time.sleep(0.15)
+                self.assertIsNone(watch_proc.poll(), "watch-remove exited before USB device was removed")
+                t_rm = time.monotonic()
+                shutil.rmtree(phys_node)
+                exit_rc = watch_proc.wait(timeout=2.0)
+                rm_elapsed = time.monotonic() - t_rm
+                self.assertIn(exit_rc, (0, 2))
+                self.assertLess(rm_elapsed, 1.0)
+            finally:
+                if watch_proc.poll() is None:
+                    watch_proc.kill()
+                    watch_proc.wait()
+                for stream in (watch_proc.stdout, watch_proc.stderr):
+                    if stream is not None:
+                        stream.close()
+
+
+class TestUsbHidDescriptorParserPythonAndC(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="fido2-hid-c-test-")
+        c_src = os.path.join(cls._tmp.name, "hid_parse_wrap.c")
+        cls.so_path = os.path.join(cls._tmp.name, "hid_parse_wrap.so")
+        src_dir = os.path.join(PROJECT_DIR, "src")
+        with open(c_src, "w", encoding="utf-8") as f:
+            f.write(
+                """
+#include <stddef.h>
+#include <stdint.h>
+#include "pcsc_fido.h"
+
+int test_parse_hid_desc(const uint8_t *buf, size_t len) {
+    return fido_parse_hid_report_descriptor_is_fido(buf, len);
+}
+"""
+            )
+        subprocess.run(
+            [
+                "gcc",
+                "-O2",
+                "-fPIC",
+                "-shared",
+                "-Wall",
+                "-Wextra",
+                f"-I{src_dir}",
+                "-I/usr/include/PCSC",
+                "-o",
+                cls.so_path,
+                c_src,
+                "-lpcsclite",
+            ],
+            check=True,
+        )
+        cls.clib = ctypes.CDLL(cls.so_path)
+        cls.clib.test_parse_hid_desc.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        cls.clib.test_parse_hid_desc.restype = ctypes.c_int
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def _check_both(self, desc: bytes, expected: bool, label: str) -> None:
+        py_res = klib.parse_fido_hid_report_descriptor(desc)
+        c_res = bool(self.clib.test_parse_hid_desc(desc, len(desc)))
+        self.assertEqual(py_res, expected, msg=f"Python parser mismatch for {label}")
+        self.assertEqual(c_res, expected, msg=f"Native C parser mismatch for {label}")
+
+    def test_valid_non_fido_malformed_and_spoofed_payload_descriptors(self) -> None:
+        # Valid 2-byte Usage Page 0xF1D0 + 1-byte Usage 0x01
+        self._check_both(
+            bytes([0x06, 0xD0, 0xF1, 0x09, 0x01, 0xA1, 0x01, 0xC0]),
+            True,
+            "standard_ctaphid_2byte",
+        )
+        # Valid 4-byte Global Usage Page (0x07 = Global Usage Page, size 4) + Usage 0x01
+        self._check_both(
+            bytes([0x07, 0xD0, 0xF1, 0x00, 0x00, 0x09, 0x01, 0xA1, 0x01, 0xC0]),
+            True,
+            "global_4byte_usage_page",
+        )
+        # Valid 4-byte extended Local Usage (0x0B = Local Usage, size 4: upper 16 bits page 0xF1D0, lower 16 bits 0x0001)
+        self._check_both(
+            bytes([0x0B, 0x01, 0x00, 0xD0, 0xF1, 0xA1, 0x01, 0xC0]),
+            True,
+            "extended_4byte_local_usage",
+        )
+        # Valid long item (0xFE) followed by real FIDO descriptor
+        self._check_both(
+            bytes([0xFE, 0x04, 0xA0, 0x11, 0x22, 0x33, 0x44, 0x06, 0xD0, 0xF1, 0x09, 0x01]),
+            True,
+            "long_item_then_valid_fido",
+        )
+        # Local Usage 0x01 declared before Global Usage Page 0xF1D0 within same Main item scope
+        self._check_both(
+            bytes([0x09, 0x01, 0x06, 0xD0, 0xF1, 0xA1, 0x01, 0xC0]),
+            True,
+            "local_usage_before_global_page",
+        )
+
+        # Non-FIDO keyboard, mouse, vendor page 0xFF00, and FIDO page with non-CTAPHID usage 0x02
+        self._check_both(bytes([0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0]), False, "usb_keyboard")
+        self._check_both(bytes([0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0xC0]), False, "usb_mouse")
+        self._check_both(bytes([0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0xC0]), False, "vendor_ff00")
+        self._check_both(bytes([0x06, 0xD0, 0xF1, 0x09, 0x02, 0xA1, 0x01, 0xC0]), False, "fido_wrong_usage")
+        # Local Usage 0x01 consumed/reset by Main Collection before Usage Page 0xF1D0
+        self._check_both(
+            bytes([0x05, 0x01, 0x09, 0x01, 0xA1, 0x01, 0x06, 0xD0, 0xF1, 0xC0]),
+            False,
+            "local_usage_reset_by_main_item",
+        )
+
+        # Truncated / malformed descriptors
+        self._check_both(b"", False, "empty")
+        self._check_both(bytes([0x06, 0xD0]), False, "truncated_2byte")
+        self._check_both(bytes([0x07, 0xD0, 0xF1]), False, "truncated_4byte")
+        self._check_both(bytes([0xFE, 0x02]), False, "truncated_long_header")
+        self._check_both(bytes([0xFE, 0x05, 0x01, 0xAA, 0xBB]), False, "truncated_long_payload")
+
+        # Spoofed 06 d0 f1 09 01 bytes inside a Long item payload or a 4-byte item payload
+        self._check_both(
+            bytes([0xFE, 0x05, 0x99, 0x06, 0xD0, 0xF1, 0x09, 0x01]),
+            False,
+            "fake_fido_bytes_inside_long_item",
+        )
+        self._check_both(
+            bytes([0x07, 0x06, 0xD0, 0xF1, 0x09, 0x09, 0x01]),
+            False,
+            "fake_fido_bytes_inside_4byte_item",
+        )
+
+
+class TestCtap2AuthModesMultiDeviceAndMultiCred(unittest.TestCase):
+    def setUp(self) -> None:
+        self.rp_id = "pam://test-workstation"
+        self.rp_hash = hashlib.sha256(self.rp_id.encode("utf-8")).digest()
+        self.priv1 = ec.generate_private_key(ec.SECP256R1())
+        self.cose1 = ES256.from_cryptography_key(self.priv1.public_key())
+        self.cred1 = bytes.fromhex("a1" * 32)
+        self.priv2 = ec.generate_private_key(ec.SECP256R1())
+        self.cose2 = ES256.from_cryptography_key(self.priv2.public_key())
+        self.cred2 = bytes.fromhex("b2" * 32)
+
+    def _build_fake_attestation_dict(
+        self,
+        cred_id: bytes,
+        cose_key: ES256,
+        flags: AuthenticatorData.FLAG,
+    ) -> dict[int, object]:
+        from fido2.webauthn import AttestedCredentialData
+
+        cred_data = AttestedCredentialData.create(b"\x00" * 16, cred_id, cose_key)
+        auth_data = AuthenticatorData.create(
+            self.rp_hash,
+            flags | AuthenticatorData.FLAG.AT,
+            1,
+            cred_data,
+        )
+        return {1: "none", 2: bytes(auth_data), 3: {}}
+
+    def _build_signed_assertion(
+        self,
+        priv_key: ec.EllipticCurvePrivateKey,
+        client_data_hash: bytes,
+        flags: AuthenticatorData.FLAG,
+        counter: int,
+        enc_hmac_secret: bytes,
+        cred_id: bytes | None = None,
+    ):
+        from unittest import mock
+
+        auth_data = AuthenticatorData.create(
+            self.rp_hash,
+            flags | AuthenticatorData.FLAG.ED,
+            counter,
+            b"",
+            {"hmac-secret": enc_hmac_secret},
+        )
+        sig = priv_key.sign(bytes(auth_data) + client_data_hash, ec.ECDSA(hashes.SHA256()))
+        assertion = mock.MagicMock()
+        assertion.auth_data = auth_data
+        assertion.signature = sig
+        assertion.credential = {"type": "public-key", "id": cred_id} if cred_id else None
+        return assertion
+
+    def test_create_and_assert_in_pin_biometric_and_touch_modes(self) -> None:
+        from unittest import mock
+
+        hmac_salt = b"\x33" * 32
+        expected_hmac = b"\x77" * 32
+        shared_secret = b"\x99" * 32
+
+        fake_proto = mock.MagicMock()
+        fake_proto.VERSION = 1
+        fake_proto.authenticate.return_value = b"\xaa" * 16
+        fake_proto.encrypt.return_value = b"\xbb" * 32
+        fake_proto.decrypt.return_value = expected_hmac
+
+        fake_cp = mock.MagicMock()
+        fake_cp.protocol = fake_proto
+        fake_cp.get_pin_token.return_value = b"pin-tok"
+        fake_cp.get_uv_token.return_value = b"uv-tok"
+        fake_cp._get_shared_secret.return_value = ({1: 2, -1: 1}, shared_secret)
+
+        # 1. PIN mode
+        ctap_pin = mock.MagicMock()
+        ctap_pin.info.versions = ["FIDO_2_0"]
+        ctap_pin.info.extensions = ["hmac-secret"]
+        ctap_pin.info.options = {"rk": True, "clientPin": True, "pinUvAuthToken": True}
+        ctap_pin.send_cbor.return_value = self._build_fake_attestation_dict(
+            self.cred1, self.cose1, AuthenticatorData.FLAG.UP | AuthenticatorData.FLAG.UV
+        )
+        ctap_pin.get_assertion.side_effect = lambda _rp, cdh, **_kw: self._build_signed_assertion(
+            self.priv1, cdh, AuthenticatorData.FLAG.UP | AuthenticatorData.FLAG.UV, 2, b"enc"
+        )
+
+        with mock.patch.object(klib, "ClientPin", side_effect=lambda _c: fake_cp) as cp_cls:
+            cp_cls.PERMISSION = klib.ClientPin.PERMISSION
+            cp_cls.is_token_supported = staticmethod(klib.ClientPin.is_token_supported)
+
+            cid, pub = klib.create_unified_hmac_credential(
+                ctap_pin, self.rp_id, "ilikepopcorn", pin="123456", auth_mode="pin"
+            )
+            self.assertEqual(cid, self.cred1)
+            fake_cp.get_pin_token.assert_called()
+            out, cnt = klib.assert_and_extract_hmac_secret(
+                ctap_pin, self.rp_id, cid, pub, pin="123456", hmac_salt=hmac_salt, auth_mode="pin"
+            )
+            self.assertEqual(out, expected_hmac)
+            self.assertEqual(cnt, 2)
+
+        # 2. Biometric mode (get_uv_token, no PIN, requires UV)
+        fake_cp.reset_mock()
+        ctap_bio = mock.MagicMock()
+        ctap_bio.info.versions = ["FIDO_2_1"]
+        ctap_bio.info.extensions = ["hmac-secret"]
+        ctap_bio.info.options = {"rk": True, "clientPin": True, "uv": True, "pinUvAuthToken": True}
+        ctap_bio.send_cbor.return_value = self._build_fake_attestation_dict(
+            self.cred1, self.cose1, AuthenticatorData.FLAG.UP | AuthenticatorData.FLAG.UV
+        )
+        ctap_bio.get_assertion.side_effect = lambda _rp, cdh, **_kw: self._build_signed_assertion(
+            self.priv1, cdh, AuthenticatorData.FLAG.UP | AuthenticatorData.FLAG.UV, 4, b"enc"
+        )
+
+        with mock.patch.object(klib, "ClientPin", side_effect=lambda _c: fake_cp) as cp_cls:
+            cp_cls.PERMISSION = klib.ClientPin.PERMISSION
+            cp_cls.is_token_supported = staticmethod(klib.ClientPin.is_token_supported)
+
+            cid_b, pub_b = klib.create_unified_hmac_credential(
+                ctap_bio, self.rp_id, "ilikepopcorn", pin=None, auth_mode="biometric"
+            )
+            self.assertEqual(cid_b, self.cred1)
+            fake_cp.get_uv_token.assert_called()
+            fake_cp.get_pin_token.assert_not_called()
+
+            out_b, cnt_b = klib.assert_and_extract_hmac_secret(
+                ctap_bio, self.rp_id, cid_b, pub_b, pin=None, hmac_salt=hmac_salt, auth_mode="biometric"
+            )
+            self.assertEqual(out_b, expected_hmac)
+            self.assertEqual(cnt_b, 4)
+
+            # Biometric mode MUST reject missing UV flag
+            ctap_bio.get_assertion.side_effect = lambda _rp, cdh, **_kw: self._build_signed_assertion(
+                self.priv1, cdh, AuthenticatorData.FLAG.UP, 5, b"enc"
+            )
+            with self.assertRaises(klib.VerificationError):
+                klib.assert_and_extract_hmac_secret(
+                    ctap_bio, self.rp_id, cid_b, pub_b, pin=None, hmac_salt=hmac_salt, auth_mode="biometric"
+                )
+
+        # 3. Touch-only mode (require_uv=False, ECDH without pin_uv_param)
+        fake_cp.reset_mock()
+        ctap_touch = mock.MagicMock()
+        ctap_touch.info.versions = ["FIDO_2_0"]
+        ctap_touch.info.extensions = ["hmac-secret"]
+        ctap_touch.info.options = {"rk": True, "clientPin": False}
+        ctap_touch.send_cbor.return_value = self._build_fake_attestation_dict(
+            self.cred2, self.cose2, AuthenticatorData.FLAG.UP
+        )
+        captured_assert_kwargs: dict[str, object] = {}
+
+        def _touch_get_assertion(_rp, cdh, **kw):
+            captured_assert_kwargs.update(kw)
+            return self._build_signed_assertion(self.priv2, cdh, AuthenticatorData.FLAG.UP, 9, b"enc")
+
+        ctap_touch.get_assertion.side_effect = _touch_get_assertion
+
+        with mock.patch.object(klib, "ClientPin", side_effect=lambda _c: fake_cp) as cp_cls:
+            cp_cls.PERMISSION = klib.ClientPin.PERMISSION
+            cp_cls.is_token_supported = staticmethod(klib.ClientPin.is_token_supported)
+
+            cid_t, pub_t = klib.create_unified_hmac_credential(
+                ctap_touch, self.rp_id, "ilikepopcorn", pin=None, auth_mode="touch"
+            )
+            self.assertEqual(cid_t, self.cred2)
+            fake_cp.get_pin_token.assert_not_called()
+            fake_cp.get_uv_token.assert_not_called()
+
+            out_t, cnt_t = klib.assert_and_extract_hmac_secret(
+                ctap_touch, self.rp_id, cid_t, pub_t, pin=None, hmac_salt=hmac_salt, auth_mode="touch"
+            )
+            self.assertEqual(out_t, expected_hmac)
+            self.assertEqual(cnt_t, 9)
+            self.assertIsNone(captured_assert_kwargs.get("pin_uv_param"))
+            self.assertIsNone(captured_assert_kwargs.get("pin_uv_protocol"))
+
+        # Verify verify_assertion_crypto still strictly rejects missing UV when require_uv=True
+        cdh_check = os.urandom(32)
+        ad_up_only = AuthenticatorData.create(self.rp_hash, AuthenticatorData.FLAG.UP, 10)
+        sig_up_only = self.priv2.sign(bytes(ad_up_only) + cdh_check, ec.ECDSA(hashes.SHA256()))
+        with self.assertRaises(klib.VerificationError):
+            klib.verify_assertion_crypto(
+                self.rp_id, cdh_check, ad_up_only, sig_up_only, self.cose2, prev_sign_count=0, require_uv=True
+            )
+        self.assertEqual(
+            klib.verify_assertion_crypto(
+                self.rp_id, cdh_check, ad_up_only, sig_up_only, self.cose2, prev_sign_count=0, require_uv=False
+            ),
+            10,
+        )
+
+    def test_open_fido2_device_multi_device_silent_up_false_selection(self) -> None:
+        from unittest import mock
+        from fido2.ctap import CtapError
+
+        dev1 = mock.MagicMock(name="dev1")
+        dev2 = mock.MagicMock(name="dev2")
+
+        ctap1 = mock.MagicMock(name="ctap1")
+        ctap1.get_assertion.side_effect = CtapError(CtapError.ERR.NO_CREDENTIALS)
+
+        matched_assertion = mock.MagicMock()
+        matched_assertion.credential = {"type": "public-key", "id": self.cred2}
+        ctap2 = mock.MagicMock(name="ctap2")
+        ctap2.get_assertion.return_value = matched_assertion
+
+        with (
+            mock.patch.object(
+                klib,
+                "list_fido2_devices",
+                return_value=[(dev1, "Key 1", "usb"), (dev2, "Key 2", "pcsc")],
+            ),
+            mock.patch.object(
+                klib,
+                "Ctap2",
+                side_effect=lambda d: ctap1 if d is dev1 else ctap2,
+            ),
+        ):
+            with klib.open_fido2_device(
+                allow_cred_ids=[self.cred2], rp_id=self.rp_id
+            ) as (chosen_dev, chosen_name, chosen_transport):
+                self.assertIs(chosen_dev, dev2)
+                self.assertEqual(chosen_name, "Key 2")
+                self.assertEqual(chosen_transport, "pcsc")
+                # Unchosen device 1 must already be closed immediately
+                dev1.close.assert_called_once()
+                dev2.close.assert_not_called()
+
+            dev2.close.assert_called_once()
+            ctap1.get_assertion.assert_called_once()
+            self.assertEqual(ctap1.get_assertion.call_args.kwargs.get("options"), {"up": False})
+            ctap2.get_assertion.assert_called_once()
+            self.assertEqual(ctap2.get_assertion.call_args.kwargs.get("options"), {"up": False})
+
+    def test_multi_credential_state_and_independent_unwrap_sign_counts(self) -> None:
+        from unittest import mock
+        from fido2.ctap import CtapError
+
+        username = "alice"
+        uid = 1001
+        fake_pw = pwd.struct_passwd((username, "x", uid, uid, "Alice", "/home/alice", "/bin/bash"))
+        secret = b"UnifiedGnomeKeyringPassphrase!2026"
+
+        hmac1 = b"\x11" * 32
+        salt1 = b"\x21" * 32
+        hkdf1, nonce1, ct1 = klib.wrap_passphrase(secret, hmac1, uid, username, self.rp_id, self.cred1)
+
+        hmac2 = b"\x22" * 32
+        salt2 = b"\x32" * 32
+        hkdf2, nonce2, ct2 = klib.wrap_passphrase(secret, hmac2, uid, username, self.rp_id, self.cred2)
+
+        entry1 = {
+            "cred_id_hex": self.cred1.hex(),
+            "cose_public_key": klib.cose_key_to_json(self.cose1),
+            "hmac_salt_hex": salt1.hex(),
+            "hkdf_salt_hex": hkdf1.hex(),
+            "nonce_hex": nonce1.hex(),
+            "ciphertext_hex": ct1.hex(),
+            "sign_count": 5,
+            "auth_mode": "pin",
+            "credential_source": "primary_key",
+            "enrolled_at": "2026-01-01T00:00:00+00:00",
+        }
+        entry2 = {
+            "cred_id_hex": self.cred2.hex(),
+            "cose_public_key": klib.cose_key_to_json(self.cose2),
+            "hmac_salt_hex": salt2.hex(),
+            "hkdf_salt_hex": hkdf2.hex(),
+            "nonce_hex": nonce2.hex(),
+            "ciphertext_hex": ct2.hex(),
+            "sign_count": 20,
+            "auth_mode": "touch",
+            "credential_source": "backup_key",
+            "enrolled_at": "2026-01-02T00:00:00+00:00",
+        }
+
+        with tempfile.TemporaryDirectory(prefix="fido2-multicred-") as state_dir:
+            klib.upsert_state_credential(username, uid, self.rp_id, entry1, state_dir=state_dir)
+            klib.upsert_state_credential(username, uid, self.rp_id, entry2, state_dir=state_dir)
+
+            st = klib.load_enrolled_state(username, state_dir=state_dir)
+            # v1 top-level fields mirror credentials[0] (entry1)
+            self.assertEqual(st["cred_id_hex"], self.cred1.hex())
+            self.assertEqual(st["sign_count"], 5)
+            creds = klib.get_state_credentials(st)
+            self.assertEqual([c["cred_id_hex"] for c in creds], [self.cred1.hex(), self.cred2.hex()])
+
+            # Unwrap using backup key (cred2) in non_interactive touch mode!
+            fake_dev2 = mock.MagicMock()
+            fake_ctap2 = mock.MagicMock()
+            fake_ctap2.info.extensions = ["hmac-secret"]
+            fake_ctap2.info.options = {"clientPin": False}
+            fake_ctap2.get_assertion.side_effect = CtapError(CtapError.ERR.INVALID_OPTION)
+
+            with (
+                mock.patch.object(pwd, "getpwnam", return_value=fake_pw),
+                mock.patch.object(klib, "list_fido2_devices", return_value=[(fake_dev2, "Backup Key", "usb")]),
+                mock.patch.object(klib, "Ctap2", return_value=fake_ctap2),
+                mock.patch.object(klib, "assert_and_extract_hmac_secret", return_value=(hmac2, 21)) as mock_assert2,
+            ):
+                recovered2 = klib.verify_and_unwrap_for_user(
+                    username=username, pin=None, state_dir=state_dir, non_interactive=True
+                )
+            self.assertEqual(recovered2, secret)
+            self.assertEqual(mock_assert2.call_args.kwargs["cred_id"], self.cred2)
+            self.assertEqual(mock_assert2.call_args.kwargs["auth_mode"], "touch")
+
+            st_after_2 = klib.load_enrolled_state(username, state_dir=state_dir)
+            creds_after_2 = klib.get_state_credentials(st_after_2)
+            self.assertEqual(creds_after_2[0]["sign_count"], 5)
+            self.assertEqual(creds_after_2[1]["sign_count"], 21)
+            # v1 top-level fields remain pinned to primary key (cred1)
+            self.assertEqual(st_after_2["cred_id_hex"], self.cred1.hex())
+            self.assertEqual(st_after_2["sign_count"], 5)
+
+            # Unwrap using primary key (cred1) with PIN!
+            fake_dev1 = mock.MagicMock()
+            fake_ctap1 = mock.MagicMock()
+            fake_ctap1.info.extensions = ["hmac-secret"]
+            fake_ctap1.info.options = {"clientPin": True}
+            probe_hit = mock.MagicMock()
+            probe_hit.credential = {"type": "public-key", "id": self.cred1}
+            fake_ctap1.get_assertion.return_value = probe_hit
+
+            with (
+                mock.patch.object(pwd, "getpwnam", return_value=fake_pw),
+                mock.patch.object(klib, "list_fido2_devices", return_value=[(fake_dev1, "Primary Key", "pcsc")]),
+                mock.patch.object(klib, "Ctap2", return_value=fake_ctap1),
+                mock.patch.object(klib, "assert_and_extract_hmac_secret", return_value=(hmac1, 8)) as mock_assert1,
+            ):
+                recovered1 = klib.verify_and_unwrap_for_user(
+                    username=username, pin="654321", state_dir=state_dir, non_interactive=False
+                )
+            self.assertEqual(recovered1, secret)
+            self.assertEqual(mock_assert1.call_args.kwargs["cred_id"], self.cred1)
+            self.assertEqual(mock_assert1.call_args.kwargs["auth_mode"], "pin")
+
+            st_after_1 = klib.load_enrolled_state(username, state_dir=state_dir)
+            creds_after_1 = klib.get_state_credentials(st_after_1)
+            self.assertEqual(creds_after_1[0]["sign_count"], 8)
+            self.assertEqual(creds_after_1[1]["sign_count"], 21)
+            self.assertEqual(st_after_1["sign_count"], 8)
+
+            # Remove primary key -> backup key promoted to v1 top-level fields
+            self.assertTrue(klib.remove_state_credential(username, self.cred1.hex(), state_dir=state_dir))
+            st_rem = klib.load_enrolled_state(username, state_dir=state_dir)
+            self.assertEqual(st_rem["cred_id_hex"], self.cred2.hex())
+            self.assertEqual(st_rem["sign_count"], 21)
+            self.assertEqual(st_rem["auth_mode"], "touch")
+
+            # Remove last key -> state file unlinked
+            self.assertTrue(klib.remove_state_credential(username, self.cred2.hex(), state_dir=state_dir))
+            self.assertFalse(os.path.exists(klib.state_file_path(username, state_dir=state_dir)))
+
+
+class TestFido2HidBridgeCancelAndErrors(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+        import types
+        from unittest import mock
+
+        bridge_path = os.path.normpath(
+            os.path.join(PROJECT_DIR, "..", "fido2-hid-bridge", "fido2_hid_bridge", "ctap_hid_device.py")
+        )
+        fake_uhid = types.ModuleType("uhid")
+
+        class FakeUHIDDevice:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.sent_inputs: list[bytes] = []
+                self.receive_output = None
+                self.receive_close = None
+                self.receive_open = None
+
+            def send_input(self, data: bytes) -> None:
+                self.sent_inputs.append(bytes(data))
+
+        fake_uhid.UHIDDevice = FakeUHIDDevice
+        fake_uhid._ReportType = int
+        fake_uhid.AsyncioBlockingUHID = object
+        fake_uhid.Bus = types.SimpleNamespace(USB=0x03)
+
+        with mock.patch.dict(sys.modules, {"uhid": fake_uhid}):
+            spec = importlib.util.spec_from_file_location("test_ctap_hid_device_mod", bridge_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        cls.bridge_mod = mod
+
+    def test_parse_initial_packet_invalid_cmd_sends_ctaphid_error(self) -> None:
+        hid_dev = self.bridge_mod.CTAPHIDDevice()
+        channel = b"\x12\x34\x56\x78"
+        # Report ID 0x00 + 4-byte channel + invalid command 0x7E (with 0x80 init bit = 0xFE) + len 0
+        bad_pkt = b"\x00" + channel + bytes([0x80 | 0x7E, 0x00, 0x00]) + b"\x00" * 57
+        parsed = hid_dev.parse_initial_packet(bad_pkt)
+        self.assertIsNone(parsed)
+
+        self.assertEqual(len(hid_dev.device.sent_inputs), 1)
+        err_pkt = hid_dev.device.sent_inputs[0]
+        self.assertEqual(len(err_pkt), 64)
+        self.assertEqual(err_pkt[:4], channel)
+        self.assertEqual(err_pkt[4], int(self.bridge_mod.CommandType.ERROR) | 0x80)
+        self.assertEqual(err_pkt[5:7], b"\x00\x01")
+        self.assertEqual(err_pkt[7], 0x01)  # ERR_INVALID_CMD
+
+    def test_handle_cancel_sets_event_and_aborts_pcsc_keepalive_loop(self) -> None:
+        import threading
+        from fido2.ctap import CtapError
+
+        entered_keepalive = threading.Event()
+
+        class FakeKeepaliveConn:
+            def connect(self, disposition=None) -> None:
+                pass
+
+            def disconnect(self) -> None:
+                pass
+
+            def transmit(self, data: list[int], protocol=None):
+                raw = bytes(data)
+                if raw[:4] == b"\x00\xa4\x04\x00":
+                    return list(b"FIDO_2_0"), 0x90, 0x00
+                if raw[:2] == b"\x80\x10":
+                    # Let CTAP2 GET_INFO (0x04) during CtapPcscDevice.__init__ succeed immediately
+                    if len(raw) >= 6 and raw[5] == 0x04:
+                        return [0x00], 0x90, 0x00
+                    return [0x02], 0x91, 0x00  # SW_UPDATE (UPNEEDED keepalive)
+                if raw[:2] == b"\x80\x11":
+                    entered_keepalive.set()
+                    return [0x02], 0x91, 0x00
+                return [], 0x6F, 0x00
+
+        pcsc_dev = self.bridge_mod.PatchedCtapPcscDevice(FakeKeepaliveConn(), "Mock Keepalive Reader")
+        hid_dev = self.bridge_mod.CTAPHIDDevice()
+        hid_dev.chosen_device = pcsc_dev
+
+        channel = [0x01, 0x02, 0x03, 0x04]
+        result_holder: list[bytes | None] = []
+
+        def _worker() -> None:
+            res = hid_dev.handle_cbor(channel, b"\x02\xa0")
+            result_holder.append(res)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        self.assertTrue(entered_keepalive.wait(timeout=2.0), "Worker never entered PC/SC keepalive loop")
+
+        channel_key = hid_dev.get_channel_key(channel)
+        cancel_ev = hid_dev.channel_cancel_events.get(channel_key)
+        self.assertIsNotNone(cancel_ev)
+        assert cancel_ev is not None
+
+        hid_dev.handle_cancel(channel, b"")
+        self.assertTrue(cancel_ev.is_set())
+
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive(), "Worker thread did not abort after handle_cancel")
+        self.assertEqual(result_holder, [bytes([CtapError.ERR.KEEPALIVE_CANCEL])])
+
+    def test_blue_team_bridge_channel_auth_short_frames_payload_and_apdu_caps(self) -> None:
+        from fido2.ctap import CtapError
+
+        dev_a = self.bridge_mod.CTAPHIDDevice()
+        dev_b = self.bridge_mod.CTAPHIDDevice()
+        self.assertIsNot(dev_a.channels_to_state, dev_b.channels_to_state)
+        self.assertIsNot(dev_a.allocated_channels, dev_b.allocated_channels)
+
+        # 1. Short HID frames (< 6 and < 8 bytes) must not raise IndexError
+        dev_a.process_hid_message([0x00, 0x01, 0x02], 0)
+        dev_a.process_hid_message([0x00, 0x01, 0x02, 0x03, 0x04, 0x90], 0)
+        self.assertEqual(dev_a.channels_to_state, {})
+
+        # 2. Unallocated channel packet rejected with 0x0B without allocating RAM in channels_to_state
+        unalloc_ch = b"\xaa\xbb\xcc\xdd"
+        flood_pkt = b"\x00" + unalloc_ch + bytes([0x80 | 0x10, 0x01, 0x00]) + b"\x41" * 57
+        dev_a.process_hid_message(list(flood_pkt), 0)
+        self.assertEqual(dev_a.channels_to_state, {})
+        self.assertEqual(dev_a.device.sent_inputs[-1][7], 0x0B)  # ERR_INVALID_CHANNEL
+
+        # 3. Allocate a legitimate channel via INIT, then test oversized lc > 7609 -> 0x03
+        dev_a.allocated_channels[unalloc_ch.hex()] = time.time()
+        oversize_pkt = b"\x00" + unalloc_ch + bytes([0x80 | 0x10, 0x20, 0x00]) + b"\x00" * 57
+        dev_a.process_hid_message(list(oversize_pkt), 0)
+        self.assertEqual(dev_a.channels_to_state, {})
+        self.assertEqual(dev_a.device.sent_inputs[-1][7], 0x03)  # ERR_INVALID_LEN
+
+        # 4. Endless SW1=0x61 APDU response chaining must cap at 64 KiB and raise CtapError
+        class EndlessChainConn:
+            def connect(self, disposition=None) -> None:
+                pass
+
+            def disconnect(self) -> None:
+                pass
+
+            def transmit(self, data: list[int], protocol=None):
+                raw = bytes(data)
+                if raw[:4] == b"\x00\xa4\x04\x00":
+                    return list(b"FIDO_2_0"), 0x90, 0x00
+                if raw[:2] == b"\x80\x10" and len(raw) >= 6 and raw[5] == 0x04:
+                    return [0x00], 0x90, 0x00
+                return [0x42] * 256, 0x61, 0xFF
+
+        bridge_pcsc = self.bridge_mod.PatchedCtapPcscDevice(EndlessChainConn(), "Rogue Reader")
+        with self.assertRaises(CtapError):
+            bridge_pcsc._chain_apdus(0x80, 0x10, 0x80, 0x00, b"\x02")
+
+        keyring_pcsc = klib.PatchedCtapPcscDevice(EndlessChainConn(), "Rogue Reader")
+        with self.assertRaises(CtapError):
+            keyring_pcsc._chain_apdus(0x80, 0x10, 0x80, 0x00, b"\x02")
+
+
+class TestBlueTeamKeyringHardening(unittest.TestCase):
+    def test_symlink_rejection_locale_sanitization_and_large_state_scan(self) -> None:
+        import json
+
+        current_user = pwd.getpwuid(os.getuid()).pw_name
+        pam_mod_so = os.path.join(PROJECT_DIR, "pam_fido2_keyring.so")
+
+        with tempfile.TemporaryDirectory(prefix="fido2-bt-") as tmpdir:
+            real_json = os.path.join(tmpdir, "target.json")
+            with open(real_json, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"version": 1, "user": current_user}) + "\n")
+
+            state_dir = os.path.join(tmpdir, "state")
+            os.makedirs(state_dir, mode=0o700, exist_ok=True)
+            sym_path = os.path.join(state_dir, f"{current_user}.json")
+            os.symlink(real_json, sym_path)
+
+            # Python load_enrolled_state refuses symlinked state file
+            with self.assertRaises(klib.VerificationError):
+                klib.load_enrolled_state(current_user, state_dir=state_dir)
+
+            # Replace symlink with > 75 KiB regular state file placing "auth_mode": "touch" past 70 KiB
+            os.unlink(sym_path)
+            padding = "x" * 72000
+            with open(sym_path, "w", encoding="utf-8") as f:
+                f.write(
+                    '{"version": 1, "pad": "'
+                    + padding
+                    + '", "credentials": [{"auth_mode": "touch"}]}\n'
+                )
+
+            env_capture = os.path.join(tmpdir, "helper_env.txt")
+            helper_path = os.path.join(tmpdir, "bt-helper.py")
+            with open(helper_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/python3\n"
+                    "import os, sys\n"
+                    f"open({env_capture!r}, 'w', encoding='utf-8').write(os.environ.get('LANG', '') + '|' + ' '.join(sys.argv[1:]))\n"
+                    "if '--non-interactive' in sys.argv:\n"
+                    "    sys.stdout.buffer.write(b'LargeScanSecret!')\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(10)\n"
+                )
+            os.chmod(helper_path, 0o755)
+
+            with open(os.path.join(tmpdir, "gdm-bt"), "w", encoding="utf-8") as f:
+                f.write(
+                    f"#%PAM-1.0\n"
+                    f"auth required {pam_mod_so} skip_pcsc helper={helper_path} state_dir={state_dir}\n"
+                    f"account required pam_permit.so\n"
+                )
+
+            # Run PAM with malicious LANG containing shell/newline metacharacters
+            libpam = ctypes.CDLL("libpam.so.0")
+            conv_type = ctypes.CFUNCTYPE(
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+            )
+
+            def _conv(_n, _m, resp_out, _app):
+                resp_out[0] = None
+                return 0
+
+            cb = conv_type(_conv)
+            conv = _PamConv(cb, None)
+            pamh = ctypes.c_void_p()
+            libpam.pam_start_confdir.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.POINTER(_PamConv),
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            libpam.pam_start_confdir.restype = ctypes.c_int
+            libpam.pam_putenv.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            libpam.pam_putenv.restype = ctypes.c_int
+            libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            libpam.pam_authenticate.restype = ctypes.c_int
+            libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            libpam.pam_end.restype = ctypes.c_int
+
+            rc = libpam.pam_start_confdir(
+                b"gdm-bt",
+                current_user.encode("utf-8"),
+                ctypes.byref(conv),
+                tmpdir.encode("utf-8"),
+                ctypes.byref(pamh),
+            )
+            self.assertEqual(rc, 0)
+            libpam.pam_putenv(pamh, b"LANG=evil$(id);foo")
+            auth_rc = libpam.pam_authenticate(pamh, 0)
+            libpam.pam_end(pamh, auth_rc)
+
+            self.assertEqual(auth_rc, 0)
+            with open(env_capture, "r", encoding="utf-8") as f:
+                captured = f.read()
+            lang_val, argv_val = captured.split("|", 1)
+            self.assertEqual(lang_val, "C.UTF-8")
+            self.assertIn("--non-interactive", argv_val)
+
 
 if __name__ == "__main__":
     unittest.main()

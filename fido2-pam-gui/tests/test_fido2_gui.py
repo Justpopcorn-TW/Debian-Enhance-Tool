@@ -452,8 +452,9 @@ class TestGtkDialogAndGateModules(unittest.TestCase):
 
         gate_mod = _load_script_module("fido2_pam_gate_states_mod", "fido2-pam-gate")
 
-        # 1. No readers -> "no_reader"
+        # 1. No readers (and no physical USB-HID FIDO key) -> "no_reader"
         with (
+            mock.patch.object(gate_mod, "DEFAULT_HIDRAW_SYSFS", "/nonexistent-hidraw-sysfs"),
             mock.patch.object(gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_S_SUCCESS, 1)),
             mock.patch.object(gate_mod, "SCardListReaders", return_value=(gate_mod.SCARD_S_SUCCESS, [])),
             mock.patch.object(gate_mod, "SCardReleaseContext"),
@@ -462,6 +463,7 @@ class TestGtkDialogAndGateModules(unittest.TestCase):
 
         # 2. Reader present, empty slot -> "waiting_card"
         with (
+            mock.patch.object(gate_mod, "DEFAULT_HIDRAW_SYSFS", "/nonexistent-hidraw-sysfs"),
             mock.patch.object(gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_S_SUCCESS, 1)),
             mock.patch.object(gate_mod, "SCardListReaders", return_value=(gate_mod.SCARD_S_SUCCESS, ["Reader A"])),
             mock.patch.object(
@@ -475,6 +477,7 @@ class TestGtkDialogAndGateModules(unittest.TestCase):
 
         # 3. Reader present with FIDO2 card (SW=9000) -> "card_ready"
         with (
+            mock.patch.object(gate_mod, "DEFAULT_HIDRAW_SYSFS", "/nonexistent-hidraw-sysfs"),
             mock.patch.object(gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_S_SUCCESS, 1)),
             mock.patch.object(gate_mod, "SCardListReaders", return_value=(gate_mod.SCARD_S_SUCCESS, ["Reader A"])),
             mock.patch.object(
@@ -501,6 +504,7 @@ class TestGtkDialogAndGateModules(unittest.TestCase):
         #     would fail with SCARD_W_UNPOWERED_CARD (pyscard disconnect after wrong PIN),
         #     but still returns "waiting_card" if SCARD_STATE_PRESENT is actually cleared.
         with (
+            mock.patch.object(gate_mod, "DEFAULT_HIDRAW_SYSFS", "/nonexistent-hidraw-sysfs"),
             mock.patch.object(gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_S_SUCCESS, 1)),
             mock.patch.object(gate_mod, "SCardListReaders", return_value=(gate_mod.SCARD_S_SUCCESS, ["Reader A"])),
             mock.patch.object(
@@ -521,6 +525,7 @@ class TestGtkDialogAndGateModules(unittest.TestCase):
             )
 
         with (
+            mock.patch.object(gate_mod, "DEFAULT_HIDRAW_SYSFS", "/nonexistent-hidraw-sysfs"),
             mock.patch.object(gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_S_SUCCESS, 1)),
             mock.patch.object(gate_mod, "SCardListReaders", return_value=(gate_mod.SCARD_S_SUCCESS, ["Reader A"])),
             mock.patch.object(
@@ -631,6 +636,7 @@ class TestGtkDialogAndGateModules(unittest.TestCase):
                 return real_write(fd, data)
 
             with (
+                mock.patch.object(gate_mod, "DEFAULT_HIDRAW_SYSFS", "/nonexistent-hidraw-sysfs"),
                 mock.patch.object(gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_S_SUCCESS, 77)),
                 mock.patch.object(gate_mod, "SCardListReaders", return_value=(gate_mod.SCARD_S_SUCCESS, ["Reader A"])),
                 mock.patch.object(gate_mod, "SCardGetStatusChange", side_effect=fake_get_status),
@@ -656,6 +662,7 @@ class TestGtkDialogAndGateModules(unittest.TestCase):
         r_fd2, w_fd2 = os.pipe()
         try:
             with (
+                mock.patch.object(gate_mod, "DEFAULT_HIDRAW_SYSFS", "/nonexistent-hidraw-sysfs"),
                 mock.patch.object(gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_S_SUCCESS, 78)),
                 mock.patch.object(gate_mod, "SCardListReaders", return_value=(gate_mod.SCARD_S_SUCCESS, [])),
                 mock.patch.object(gate_mod, "SCardReleaseContext") as mock_rel,
@@ -852,6 +859,247 @@ class TestGtkDialogAndGateModules(unittest.TestCase):
             os.close(r_fd)
             os.close(w_fd)
 
+    def test_usb_hid_report_descriptor_and_virtual_bridge_filtering(self) -> None:
+        import shutil
+        import threading
+        from unittest import mock
+
+        gate_mod = _load_script_module("fido2_pam_gate_hid_mod", "fido2-pam-gate")
+
+        # Standard CTAPHID report descriptor: Usage Page 0xF1D0, Usage 0x01, Collection Application...
+        fido_desc = bytes(
+            [
+                0x06, 0xD0, 0xF1,  # Usage Page (FIDO Alliance 0xF1D0)
+                0x09, 0x01,        # Usage (U2F Authenticator Device 0x01)
+                0xA1, 0x01,        # Collection (Application)
+                0x09, 0x20,        #   Usage (Input Report Data)
+                0x15, 0x00,        #   Logical Minimum (0)
+                0x26, 0xFF, 0x00,  #   Logical Maximum (255)
+                0x75, 0x08,        #   Report Size (8)
+                0x95, 0x40,        #   Report Count (64)
+                0x81, 0x02,        #   Input (Data, Var, Abs)
+                0xC0,              # End Collection
+            ]
+        )
+        # Descriptor with a preceding long item (0xFE) + keyboard collection + FIDO collection
+        composite_fido_desc = (
+            bytes([0xFE, 0x03, 0x55, 0xAA, 0xBB, 0xCC])
+            + bytes([0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0])
+            + fido_desc
+        )
+        keyboard_only_desc = bytes([0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0])
+
+        self.assertTrue(gate_mod.parse_fido_hid_report_descriptor(fido_desc))
+        self.assertTrue(gate_mod.parse_fido_hid_report_descriptor(composite_fido_desc))
+        self.assertFalse(gate_mod.parse_fido_hid_report_descriptor(keyboard_only_desc))
+        self.assertFalse(gate_mod.parse_fido_hid_report_descriptor(b""))
+        self.assertFalse(gate_mod.parse_fido_hid_report_descriptor(b"\x06\xd0"))  # truncated
+
+        with tempfile.TemporaryDirectory() as sysfs_root:
+            def add_hidraw(name: str, vid: int, pid: int, hid_name: str, desc: bytes) -> str:
+                dev_dir = os.path.join(sysfs_root, name, "device")
+                os.makedirs(dev_dir, exist_ok=True)
+                with open(os.path.join(dev_dir, "uevent"), "w", encoding="utf-8") as f:
+                    f.write(
+                        f"DRIVER=hid-generic\n"
+                        f"HID_ID=0003:{vid:08X}:{pid:08X}\n"
+                        f"HID_NAME={hid_name}\n"
+                    )
+                with open(os.path.join(dev_dir, "report_descriptor"), "wb") as f:
+                    f.write(desc)
+                return os.path.join(sysfs_root, name)
+
+            # 1. Virtual fido2-hid-bridge (0x9999:0x9999) + keyboard MUST be ignored!
+            add_hidraw("hidraw0", 0x046D, 0xC52B, "USB Keyboard", keyboard_only_desc)
+            add_hidraw("hidraw1", 0x9999, 0x9999, "FIDO2 Virtual USB Device", fido_desc)
+
+            self.assertEqual(gate_mod.list_physical_fido_hid_devices(sysfs_root), [])
+            with mock.patch.object(
+                gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_E_NO_SERVICE, 0)
+            ):
+                self.assertEqual(gate_mod.probe_fido_pcsc_state(hidraw_sysfs=sysfs_root), "no_reader")
+
+            # 2. Plug in physical YubiKey (0x1050:0x0407) -> detected immediately even with pcscd stopped!
+            yk_dir = add_hidraw("hidraw2", 0x1050, 0x0407, "Yubico YubiKey OTP+FIDO+CCID", fido_desc)
+            devs = gate_mod.list_physical_fido_hid_devices(sysfs_root)
+            self.assertEqual(len(devs), 1)
+            self.assertEqual(devs[0]["hidraw"], "hidraw2")
+            self.assertEqual(devs[0]["vid"], 0x1050)
+            self.assertEqual(devs[0]["pid"], 0x0407)
+            self.assertEqual(devs[0]["name"], "Yubico YubiKey OTP+FIDO+CCID")
+
+            with mock.patch.object(
+                gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_E_NO_SERVICE, 0)
+            ):
+                self.assertEqual(gate_mod.probe_fido_pcsc_state(hidraw_sysfs=sysfs_root), "card_ready")
+
+            # 3. _watch_for_card_removal emits "no_reader\n" when physical USB key is unplugged (and no PC/SC reader)
+            r_fd, w_fd = os.pipe()
+            try:
+                stop_ev = threading.Event()
+
+                def unplug_soon() -> None:
+                    time.sleep(0.08)
+                    shutil.rmtree(yk_dir)
+
+                t_unplug = threading.Thread(target=unplug_soon, daemon=True)
+                t_unplug.start()
+                with mock.patch.object(
+                    gate_mod, "SCardEstablishContext", return_value=(gate_mod.SCARD_E_NO_SERVICE, 0)
+                ):
+                    gate_mod._watch_for_card_removal(stop_ev, w_fd, hidraw_sysfs=sysfs_root)
+                t_unplug.join(timeout=1.0)
+                self.assertEqual(os.read(r_fd, 64), b"no_reader\n")
+            finally:
+                os.close(r_fd)
+                os.close(w_fd)
+
+    def test_get_user_enrolled_modes_variants(self) -> None:
+        gate_mod = _load_script_module("fido2_pam_gate_modes_mod", "fido2-pam-gate")
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+            tf.write(
+                "# u2f_keys test\n"
+                "pin_user:credA,pkA,es256,+presence+pin\n"
+                "bio_user:credB,pkB,es256,+presence+verification\n"
+                "touch_user:credC,pkC,es256,+presence\n"
+                "legacy_user:credD,pkD\n"
+                "multi_user:cred1,pk1,es256,+presence+verification:cred2,pk2,es256,+presence+pin\n"
+            )
+            auth_path = tf.name
+        try:
+            self.assertEqual(gate_mod.get_user_enrolled_modes("pin_user", auth_path), {"pin"})
+            self.assertEqual(gate_mod.get_user_enrolled_modes("bio_user", auth_path), {"biometric"})
+            self.assertEqual(gate_mod.get_user_enrolled_modes("touch_user", auth_path), {"touch"})
+            self.assertEqual(gate_mod.get_user_enrolled_modes("legacy_user", auth_path), {"touch"})
+            self.assertEqual(
+                gate_mod.get_user_enrolled_modes("multi_user", auth_path),
+                {"biometric", "pin"},
+            )
+            self.assertEqual(gate_mod.get_user_enrolled_modes("unknown_user", auth_path), set())
+        finally:
+            os.unlink(auth_path)
+
+    def test_authenticate_via_gui_touch_and_biometric_flows(self) -> None:
+        from unittest import mock
+
+        gate_mod = _load_script_module("fido2_pam_gate_touch_flows_mod", "fido2-pam-gate")
+        pw = pwd.getpwuid(os.getuid())
+
+        for loc, expected_title in (
+            ("zh_TW.UTF-8", "請觸碰實體通行密鑰"),
+            ("zh_CN.UTF-8", "请触碰实体通行密钥"),
+            ("en_US.UTF-8", "Touch your physical passkey"),
+        ):
+            ds = info.DialogStrings.for_locale(loc)
+            self.assertEqual(ds.touch_label, expected_title)
+            self.assertTrue(len(ds.touch_hint) > 10)
+
+        class FakeProc:
+            def __init__(self, r_fd: int) -> None:
+                self._r_fd = r_fd
+                self.stdin = None
+                self.stdout = self
+                self._rc: int | None = None
+
+            def fileno(self) -> int:
+                return self._r_fd
+
+            def close(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                self._rc = 0
+                return 0
+
+            def poll(self) -> int | None:
+                return self._rc
+
+            def terminate(self) -> None:
+                self._rc = 0
+
+            def kill(self) -> None:
+                self._rc = 0
+
+        # 1. Direct biometric/touch success -> sends {"status": "ok"} and returns True without PIN prompt
+        r_fd, w_fd = os.pipe()
+        try:
+            sent_cmds: list[dict[str, object]] = []
+            launched_ctx: dict[str, object] = {}
+            fake_proc = FakeProc(r_fd)
+
+            def capture_launch(**kwargs):
+                launched_ctx.update(kwargs["context"])
+                return fake_proc
+
+            with (
+                mock.patch.object(
+                    gate_mod,
+                    "find_gui_session",
+                    return_value=("/run/user/1000", "wayland-0", {"LANG": "zh_TW.UTF-8"}),
+                ),
+                mock.patch.object(gate_mod, "_launch_pin_session", side_effect=capture_launch),
+                mock.patch.object(gate_mod, "verify_touch_or_uv_with_pam", return_value=True) as mock_uv,
+                mock.patch.object(gate_mod, "_watch_for_card_removal", side_effect=lambda ev, *_a: ev.wait(2.0)),
+                mock.patch.object(gate_mod, "verify_pin_with_pam") as mock_pin,
+                mock.patch.object(
+                    gate_mod,
+                    "_send_dialog_cmd",
+                    side_effect=lambda _p, payload: (sent_cmds.append(payload), True)[1],
+                ),
+            ):
+                ok = gate_mod.authenticate_via_gui(
+                    pw, "sudo", initial_state="touch_auth", enrolled_modes={"biometric"}
+                )
+            self.assertTrue(ok)
+            self.assertEqual(launched_ctx.get("initial_state"), "touch_auth")
+            self.assertEqual(launched_ctx.get("touch_label"), "請觸碰實體通行密鑰")
+            mock_uv.assert_called_once_with(pw.pw_name, require_uv=True)
+            mock_pin.assert_not_called()
+            self.assertEqual(sent_cmds, [{"status": "ok"}])
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+        # 2. Biometric/touch fails -> smoothly transitions in-place via {"status": "card_ready"} to PIN entry -> PIN succeeds!
+        r_fd2, w_fd2 = os.pipe()
+        try:
+            sent_cmds2: list[dict[str, object]] = []
+            fake_proc2 = FakeProc(r_fd2)
+            with (
+                mock.patch.object(
+                    gate_mod,
+                    "find_gui_session",
+                    return_value=("/run/user/1000", "wayland-0", {"LANG": "en_US.UTF-8"}),
+                ),
+                mock.patch.object(gate_mod, "_launch_pin_session", return_value=fake_proc2),
+                mock.patch.object(gate_mod, "verify_touch_or_uv_with_pam", return_value=False) as mock_uv2,
+                mock.patch.object(gate_mod, "_watch_for_card_removal", side_effect=lambda ev, *_a: ev.wait(2.0)),
+                mock.patch.object(gate_mod, "probe_fido_pcsc_state", return_value="card_ready"),
+                mock.patch.object(gate_mod, "_read_pin_or_card_removal", return_value=("pin", "654321")),
+                mock.patch.object(gate_mod, "verify_pin_with_pam", return_value=True) as mock_pin2,
+                mock.patch.object(
+                    gate_mod,
+                    "_send_dialog_cmd",
+                    side_effect=lambda _p, payload: (sent_cmds2.append(payload), True)[1],
+                ),
+            ):
+                ok2 = gate_mod.authenticate_via_gui(
+                    pw, "sudo", initial_state="touch_auth", enrolled_modes={"touch", "pin"}
+                )
+            self.assertTrue(ok2)
+            mock_uv2.assert_called_once_with(pw.pw_name, require_uv=False)
+            mock_pin2.assert_called_once_with(pw.pw_name, b"654321")
+            self.assertEqual(
+                sent_cmds2,
+                [
+                    {"status": "card_ready", "pin_timeout": gate_mod.DIALOG_TIMEOUT_SECS},
+                    {"status": "ok"},
+                ],
+            )
+        finally:
+            os.close(r_fd2)
+            os.close(w_fd2)
+
 
 class TestGnomeShellExtensionAndDBusClient(unittest.TestCase):
     EXT_DIR = os.path.abspath(
@@ -925,6 +1173,7 @@ class TestGnomeShellExtensionAndDBusClient(unittest.TestCase):
                     f.write(
                         f"""
 import Gio from 'gi://Gio';
+import GioUnix from 'gi://GioUnix';
 import GLib from 'gi://GLib';
 
 const EVENTS_LOG = {json.dumps(events_log)};
@@ -1163,6 +1412,7 @@ loop.run();
                     f.write(
                         f"""
 import Gio from 'gi://Gio';
+import GioUnix from 'gi://GioUnix';
 import GLib from 'gi://GLib';
 
 const EVENTS_LOG = {json.dumps(events_log)};
@@ -1525,6 +1775,279 @@ loop.run();
                         gjs_proc.stderr.close()
                 bus_proc.terminate()
                 bus_proc.wait(timeout=5)
+
+    def test_blue_team_await_pin_fd_out_of_band_and_session_locked_abort(self) -> None:
+        dialog_bin = os.path.join(LIBEXEC_DIR, "fido2-pin-dialog")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bus_sock = os.path.join(tmpdir, "bus")
+            events_log = os.path.join(tmpdir, "fd_events.json")
+            bus_proc = subprocess.Popen(
+                [
+                    "dbus-daemon",
+                    "--session",
+                    f"--address=unix:path={bus_sock}",
+                    "--nopidfile",
+                    "--nofork",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            gjs_proc = None
+            try:
+                for _ in range(40):
+                    if os.path.exists(bus_sock):
+                        break
+                    time.sleep(0.05)
+                addr = f"unix:path={bus_sock}"
+
+                js_server = os.path.join(tmpdir, "server_fd.js")
+                with open(js_server, "w", encoding="utf-8") as f:
+                    f.write(
+                        f"""
+import Gio from 'gi://Gio';
+import GioUnix from 'gi://GioUnix';
+import GLib from 'gi://GLib';
+
+const EVENTS_LOG = {json.dumps(events_log)};
+const IFACE_XML = `
+<node>
+  <interface name="org.fido2.PamPrompt">
+    <method name="StartPrompt">
+      <arg type="s" name="context_json" direction="in"/>
+      <arg type="u" name="timeout_secs" direction="in"/>
+      <arg type="s" name="prompt_id" direction="out"/>
+    </method>
+    <method name="AwaitPin">
+      <arg type="s" name="prompt_id" direction="in"/>
+      <arg type="b" name="accepted" direction="out"/>
+      <arg type="s" name="pin" direction="out"/>
+    </method>
+    <method name="AwaitPinFd">
+      <arg type="s" name="prompt_id" direction="in"/>
+      <arg type="h" name="write_fd" direction="in"/>
+      <arg type="b" name="accepted" direction="out"/>
+    </method>
+    <method name="FinishAttempt">
+      <arg type="s" name="prompt_id" direction="in"/>
+      <arg type="b" name="ok" direction="in"/>
+      <arg type="s" name="error_msg" direction="in"/>
+      <arg type="b" name="done" direction="out"/>
+    </method>
+    <method name="CancelPrompt">
+      <arg type="s" name="prompt_id" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+  </interface>
+</node>`;
+
+class Server {{
+    constructor() {{
+        this.legacyAwaitCalls = 0;
+        this.fdAwaitCalls = 0;
+    }}
+    _save() {{
+        GLib.file_set_contents(EVENTS_LOG, JSON.stringify({{
+            legacyAwaitCalls: this.legacyAwaitCalls,
+            fdAwaitCalls: this.fdAwaitCalls,
+        }}));
+    }}
+    StartPromptAsync([ctxJson, _timeout], inv) {{
+        const ctx = JSON.parse(ctxJson);
+        if (ctx.locked) {{
+            inv.return_value(new GLib.Variant('(s)', ['__SESSION_LOCKED__']));
+            return;
+        }}
+        inv.return_value(new GLib.Variant('(s)', [GLib.uuid_string_random()]));
+    }}
+    AwaitPinAsync([_promptId], inv) {{
+        this.legacyAwaitCalls += 1;
+        this._save();
+        inv.return_value(new GLib.Variant('(bs)', [false, '']));
+    }}
+    AwaitPinFdAsync([_promptId, fdIdx], inv) {{
+        this.fdAwaitCalls += 1;
+        this._save();
+        const fdList = inv.get_message().get_unix_fd_list();
+        const stolen = fdList.steal_fds();
+        const fd = stolen[fdIdx];
+        const StreamCls = GioUnix?.OutputStream ?? Gio.UnixOutputStream;
+        const stream = StreamCls.new(fd, true);
+        const bytes = new TextEncoder().encode('739182');
+        stream.write_all(bytes, null);
+        stream.close(null);
+        inv.return_value(new GLib.Variant('(b)', [true]));
+    }}
+    FinishAttemptAsync([_id, _ok, _err], inv) {{
+        inv.return_value(new GLib.Variant('(b)', [true]));
+    }}
+    CancelPromptAsync([_id], inv) {{
+        inv.return_value(new GLib.Variant('(b)', [true]));
+    }}
+}}
+
+const loop = new GLib.MainLoop(null, false);
+const impl = Gio.DBusExportedObject.wrapJSObject(IFACE_XML, new Server());
+impl.export(Gio.DBus.session, '/org/fido2/PamPrompt');
+Gio.bus_own_name(Gio.BusType.SESSION, 'org.fido2.PamPrompt', Gio.BusNameOwnerFlags.REPLACE, null, null, null);
+loop.run();
+"""
+                    )
+
+                env = os.environ.copy()
+                env["DBUS_SESSION_BUS_ADDRESS"] = addr
+                gjs_proc = subprocess.Popen(
+                    ["gjs", "-m", js_server],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+
+                from gi.repository import Gio, GLib
+
+                conn = Gio.DBusConnection.new_for_address_sync(
+                    addr,
+                    Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                    | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                    None,
+                    None,
+                )
+                for _ in range(40):
+                    if conn.call_sync(
+                        "org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "NameHasOwner",
+                        GLib.Variant("(s)", ("org.fido2.PamPrompt",)),
+                        GLib.VariantType("(b)"),
+                        Gio.DBusCallFlags.NONE,
+                        300,
+                        None,
+                    ).unpack()[0]:
+                        break
+                    time.sleep(0.05)
+
+                # 1. Locked session MUST immediately cancel & exit 1 without falling back to GTK4
+                locked_env = env.copy()
+                locked_env["FIDO2_DIALOG_CONTEXT"] = json.dumps({"locked": True, "message": "test"})
+                locked_res = subprocess.run(
+                    [dialog_bin, "--session"],
+                    env=locked_env,
+                    input="",
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(locked_res.returncode, 1)
+                self.assertEqual(json.loads(locked_res.stdout.strip()), {"action": "cancel"})
+
+                # 2. AwaitPinFd delivers PIN over kernel pipe without calling legacy AwaitPin (and < 2s, no GC hang)
+                t_fd_start = time.monotonic()
+                ok_env = env.copy()
+                ok_env["FIDO2_DIALOG_CONTEXT"] = json.dumps({"locked": False, "message": "test"})
+                proc = subprocess.Popen(
+                    [dialog_bin, "--session"],
+                    env=ok_env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    assert proc.stdin is not None and proc.stdout is not None
+                    msg = json.loads(proc.stdout.readline())
+                    self.assertEqual(msg, {"pin": "739182"})
+                    proc.stdin.write(json.dumps({"status": "ok"}) + "\n")
+                    proc.stdin.flush()
+                    self.assertEqual(proc.wait(timeout=5), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    for s in (proc.stdin, proc.stdout, proc.stderr):
+                        if s is not None:
+                            s.close()
+                self.assertLess(time.monotonic() - t_fd_start, 2.0)
+
+                with open(events_log, "r", encoding="utf-8") as f:
+                    ev = json.load(f)
+                self.assertEqual(ev["legacyAwaitCalls"], 0)
+                self.assertEqual(ev["fdAwaitCalls"], 1)
+            finally:
+                if gjs_proc is not None:
+                    gjs_proc.terminate()
+                    gjs_proc.wait(timeout=5)
+                    if gjs_proc.stderr is not None:
+                        gjs_proc.stderr.close()
+                bus_proc.terminate()
+                bus_proc.wait(timeout=5)
+
+    def test_blue_team_logind_session_lock_ssh_affinity_and_polkit_pid_spoof(self) -> None:
+        from unittest import mock
+
+        gate_mod = _load_script_module("fido2_pam_gate_bt_mod", "fido2-pam-gate")
+        watch_mod = _load_script_module("fido2_polkit_watch_bt_mod", "fido2-polkit-watch")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess_dir = os.path.join(tmpdir, "sessions")
+            proc_dir = os.path.join(tmpdir, "proc")
+            os.makedirs(sess_dir)
+            os.makedirs(os.path.join(proc_dir, "4242"))
+            os.makedirs(os.path.join(proc_dir, "9999"))
+
+            with open(os.path.join(sess_dir, "2"), "w", encoding="utf-8") as f:
+                f.write("UID=1000\nTYPE=wayland\nACTIVE=1\nSTATE=active\nLOCKED_HINT=0\n")
+            with open(os.path.join(sess_dir, "55"), "w", encoding="utf-8") as f:
+                f.write("UID=1000\nTYPE=tty\nACTIVE=1\nSTATE=active\nREMOTE=1\n")
+            with open(os.path.join(proc_dir, "4242", "cgroup"), "w", encoding="utf-8") as f:
+                f.write("0::/user.slice/user-1000.slice/session-2.scope\n")
+            with open(os.path.join(proc_dir, "9999", "cgroup"), "w", encoding="utf-8") as f:
+                f.write("0::/user.slice/user-1000.slice/session-55.scope\n")
+
+            # Local graphical unlocked sudo allowed; remote SSH sudo rejected
+            self.assertTrue(
+                gate_mod.verify_local_unlocked_graphical_caller(
+                    1000, "sudo", 4242, sessions_dir=sess_dir, proc_root=proc_dir
+                )
+            )
+            self.assertFalse(
+                gate_mod.verify_local_unlocked_graphical_caller(
+                    1000, "sudo", 9999, sessions_dir=sess_dir, proc_root=proc_dir
+                )
+            )
+
+            # Lock the graphical session -> both sudo and polkit-1 rejected
+            with open(os.path.join(sess_dir, "2"), "w", encoding="utf-8") as f:
+                f.write("UID=1000\nTYPE=wayland\nACTIVE=1\nSTATE=active\nLOCKED_HINT=1\n")
+            self.assertFalse(
+                gate_mod.verify_local_unlocked_graphical_caller(
+                    1000, "sudo", 4242, sessions_dir=sess_dir, proc_root=proc_dir
+                )
+            )
+            self.assertFalse(
+                gate_mod.verify_local_unlocked_graphical_caller(
+                    1000, "polkit-1", 4242, sessions_dir=sess_dir, proc_root=proc_dir
+                )
+            )
+
+        # Polkit CheckAuthorization PID spoofing: non-root sender (pid=2222) claims pid=1 -> records 2222
+        fake_watcher = watch_mod.PolkitDBusWatcher.__new__(watch_mod.PolkitDBusWatcher)
+        fake_watcher.recent_checks = []
+        fake_watcher._get_bus_pid = lambda _name: 2222
+        with (
+            mock.patch.object(watch_mod, "read_proc_ruid", return_value=1000),
+            mock.patch.object(
+                watch_mod,
+                "snapshot_process_for_context",
+                side_effect=lambda pid: {"pid": pid, "ruid": 1000},
+            ),
+        ):
+            fake_watcher._handle_check_auth(
+                ":1.99",
+                (("unix-process", {"pid": 1}), "org.gnome.gparted", {}, 1, "c1"),
+            )
+        self.assertEqual(len(fake_watcher.recent_checks), 1)
+        self.assertEqual(fake_watcher.recent_checks[0]["snap"]["pid"], 2222)
 
 
 if __name__ == "__main__":

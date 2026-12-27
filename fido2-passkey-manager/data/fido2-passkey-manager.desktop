@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Passkey Manager
+Name[zh_TW]=通行密鑰管理
+Name[zh_CN]=通行密钥管理
+GenericName=FIDO2 Passkey Manager
+GenericName[zh_TW]=FIDO2 通行密鑰管理工具
+GenericName[zh_CN]=FIDO2 通行密钥管理工具
+Comment=Manage FIDO2 passkeys for root elevation and screen unlock
+Comment[zh_TW]=管理用於管理員提權與螢幕解鎖的 FIDO2 通行密鑰
+Comment[zh_CN]=管理用于管理员提权与屏幕解锁的 FIDO2 通行密钥
+Exec=/usr/local/bin/fido2-passkey-manager
+Icon=fido2-passkey-manager
+Terminal=false
+Categories=System;Security;
+Keywords=passkey;fido2;smartcard;yubikey;pam;sudo;polkit;unlock;security;
+StartupNotify=true
+StartupWMClass=org.debian-enhance.fido2-passkey-manager

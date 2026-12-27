@@ -32,7 +32,7 @@ EXT_SRC_DIR="${SCRIPT_DIR}/gnome-shell-extension/${EXT_UUID}"
 EXT_DST_DIR="/usr/share/gnome-shell/extensions/${EXT_UUID}"
 BACKUP_DIR="/var/backups/fido2-pam-gui-$(date +%Y%m%d-%H%M%S)"
 
-mkdir -p "${BACKUP_DIR}"
+install -d -m 0700 -o root -g root "${BACKUP_DIR}"
 for fname in fido2-pam-gate fido2-pin-dialog fido2-polkit-watch fido2_process_info.py; do
     if [[ -e "${LIBEXEC_DIR}/${fname}" ]]; then
         cp -a "${LIBEXEC_DIR}/${fname}" "${BACKUP_DIR}/"
@@ -53,7 +53,8 @@ python3 -m py_compile \
 
 install -m 0644 -o root -g root "${SCRIPT_DIR}/systemd/fido2-polkit-watch.service" "${SYSTEMD_DIR}/fido2-polkit-watch.service"
 systemctl daemon-reload
-systemctl enable --now fido2-polkit-watch.service
+systemctl enable fido2-polkit-watch.service
+systemctl restart fido2-polkit-watch.service
 systemctl status --no-pager fido2-polkit-watch.service || true
 
 install -d -m 0755 -o root -g root "${EXT_DST_DIR}"
@@ -108,7 +109,7 @@ fi
 
 if [[ "${WITH_PAM}" -eq 1 ]]; then
     PAM_BACKUP_DIR="/var/backups/pam-pre-fido2-$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "${PAM_BACKUP_DIR}"
+    install -d -m 0700 -o root -g root "${PAM_BACKUP_DIR}"
     for pam_file in polkit-1 sudo sudo-i fido2-pin-verify; do
         if [[ -e "/etc/pam.d/${pam_file}" ]]; then
             cp -a "/etc/pam.d/${pam_file}" "${PAM_BACKUP_DIR}/"

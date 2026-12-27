@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CTL="/usr/local/libexec/fido2-passkey-manager-ctl"
+if [[ ! -x "${CTL}" ]]; then
+    SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    CTL="${SCRIPT_DIR}/../libexec/fido2-passkey-manager-ctl"
+fi
+
+if [[ "${EUID}" -eq 0 ]]; then
+    exec "${CTL}" "$@"
+fi
+
+exec /usr/bin/pkexec "${CTL}" "$@"

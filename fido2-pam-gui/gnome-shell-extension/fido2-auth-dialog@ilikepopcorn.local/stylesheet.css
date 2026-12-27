@@ -63,3 +63,22 @@
 .fido2-wait-card-notice {
     color: #ffbe6f;
 }
+
+.fido2-field-label {
+    font-size: 0.85em;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.88);
+    margin-top: 8px;
+    margin-bottom: 4px;
+}
+
+.fido2-secondary-entry {
+    margin-top: 2px;
+}
+
+.fido2-info-label {
+    font-size: 0.84em;
+    color: #8cc4ff;
+    text-align: center;
+    margin-top: 6px;
+}

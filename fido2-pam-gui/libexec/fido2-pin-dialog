@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -sP
 """GNOME Shell D-Bus + GTK4/Libadwaita dialog for FIDO2 card PIN authentication."""
 
 from __future__ import annotations
@@ -28,6 +28,8 @@ DEFAULT_TIMEOUT_SECS = 30
 SHELL_BUS_NAME = "org.fido2.PamPrompt"
 SHELL_OBJECT_PATH = "/org/fido2/PamPrompt"
 SHELL_IFACE_NAME = "org.fido2.PamPrompt"
+SESSION_LOCKED_SENTINEL = "__SESSION_LOCKED__"
+MAX_IPC_LINE_BYTES = 65536
 
 GNOME_MODAL_CSS = """
 window.fido-shell-window,
@@ -245,6 +247,8 @@ def _load_dialog_context() -> dict[str, Any]:
         "error": error_msg,
         "wait_card_label": strings.wait_card_label,
         "wait_card_hint": strings.wait_card_hint,
+        "touch_label": strings.touch_label,
+        "touch_hint": strings.touch_hint,
         "card_removed": strings.card_removed,
         "initial_state": "pin",
     }
@@ -460,7 +464,8 @@ class GnomeStylePinDialogApp(Adw.Application):
         card.append(user_box)
 
         entry_margin = 24
-        waiting_card = str(self.ctx.get("initial_state") or "pin") == "wait_card"
+        init_state = str(self.ctx.get("initial_state") or "pin")
+        waiting_card = init_state in ("wait_card", "touch_auth")
         try:
             wait_timeout_secs = max(
                 self.timeout_secs,
@@ -468,6 +473,11 @@ class GnomeStylePinDialogApp(Adw.Application):
             )
         except (TypeError, ValueError):
             wait_timeout_secs = max(self.timeout_secs, 60)
+
+        default_wait_title = str(self.ctx.get("wait_card_label") or self.strings.wait_card_label)
+        default_wait_hint = str(self.ctx.get("wait_card_hint") or self.strings.wait_card_hint)
+        default_touch_title = str(self.ctx.get("touch_label") or self.strings.touch_label)
+        default_touch_hint = str(self.ctx.get("touch_hint") or self.strings.touch_hint)
 
         wait_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         wait_box.add_css_class("fido-wait-card-box")
@@ -483,7 +493,7 @@ class GnomeStylePinDialogApp(Adw.Application):
         wait_header.append(wait_icon)
 
         wait_title = Gtk.Label(
-            label=str(self.ctx.get("wait_card_label") or self.strings.wait_card_label)
+            label=default_touch_title if init_state == "touch_auth" else default_wait_title
         )
         wait_title.add_css_class("fido-wait-card-title")
         wait_header.append(wait_title)
@@ -492,8 +502,9 @@ class GnomeStylePinDialogApp(Adw.Application):
         wait_header.append(wait_spinner)
         wait_box.append(wait_header)
 
-        default_wait_hint = str(self.ctx.get("wait_card_hint") or self.strings.wait_card_hint)
-        wait_hint = Gtk.Label(label=default_wait_hint)
+        wait_hint = Gtk.Label(
+            label=default_touch_hint if init_state == "touch_auth" else default_wait_hint
+        )
         wait_hint.add_css_class("fido-wait-card-hint")
         wait_hint.set_halign(Gtk.Align.CENTER)
         wait_hint.set_justify(Gtk.Justification.CENTER)
@@ -663,6 +674,7 @@ class GnomeStylePinDialogApp(Adw.Application):
             if status == "card_ready":
                 waiting_card = False
                 awaiting_verify = False
+                wait_title.set_text(default_wait_title)
                 wait_hint.remove_css_class("fido-wait-card-notice")
                 wait_hint.set_text(default_wait_hint)
                 pin_timeout = msg.get("pin_timeout")
@@ -677,24 +689,31 @@ class GnomeStylePinDialogApp(Adw.Application):
                 ensure_stdin_read()
                 return
 
-            if status == "wait_card":
+            if status in ("wait_card", "touch_auth"):
                 waiting_card = True
                 awaiting_verify = False
                 active_error = ""
                 pin_entry.set_text("")
                 pin_entry.remove_css_class("fido-error-ring")
-                notice = str(msg.get("message") or "")
-                if notice:
-                    wait_hint.set_text(notice)
-                    wait_hint.add_css_class("fido-wait-card-notice")
-                else:
-                    wait_hint.set_text(default_wait_hint)
+                if status == "touch_auth":
+                    wait_title.set_text(str(msg.get("title") or default_touch_title))
+                    wait_hint.set_text(str(msg.get("message") or default_touch_hint))
                     wait_hint.remove_css_class("fido-wait-card-notice")
+                else:
+                    wait_title.set_text(str(msg.get("title") or default_wait_title))
+                    notice = str(msg.get("message") or "")
+                    if notice:
+                        wait_hint.set_text(notice)
+                        wait_hint.add_css_class("fido-wait-card-notice")
+                    else:
+                        wait_hint.set_text(default_wait_hint)
+                        wait_hint.remove_css_class("fido-wait-card-notice")
                 wt = msg.get("wait_timeout")
                 try:
-                    wt_secs = max(5, int(wt)) if wt is not None else wait_timeout_secs
+                    default_wt = self.timeout_secs if status == "touch_auth" else wait_timeout_secs
+                    wt_secs = max(5, int(wt)) if wt is not None else default_wt
                 except (TypeError, ValueError):
-                    wt_secs = wait_timeout_secs
+                    wt_secs = self.timeout_secs if status == "touch_auth" else wait_timeout_secs
                 apply_mode_ui()
                 arm_timeout(wt_secs)
                 ensure_stdin_read()
@@ -804,6 +823,22 @@ def _open_session_bus(bus_address: str = "") -> Gio.DBusConnection | None:
         return None
 
 
+def _shell_supports_method(conn: Gio.DBusConnection, method_name: str) -> bool:
+    try:
+        xml_str = conn.call_sync(
+            SHELL_BUS_NAME,
+            SHELL_OBJECT_PATH,
+            "org.freedesktop.DBus.Introspectable",
+            "Introspect",
+            None,
+            GLib.VariantType("(s)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            500,
+            None,
+        ).unpack()[0]
+        return method_name in str(xml_str)
+    except Exception:
+        return False
 def _shell_supports_wait_card(conn: Gio.DBusConnection) -> bool:
     try:
         xml_str = conn.call_sync(
@@ -819,6 +854,31 @@ def _shell_supports_wait_card(conn: Gio.DBusConnection) -> bool:
         ).unpack()[0]
         xml_text = str(xml_str)
         return "SetCardReady" in xml_text and "SetWaitingCard" in xml_text
+    except Exception:
+        return False
+
+
+def _verify_shell_bus_owner(conn: Gio.DBusConnection) -> bool:
+    try:
+        owner_pid = int(
+            conn.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                GLib.Variant("(s)", (SHELL_BUS_NAME,)),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                500,
+                None,
+            ).unpack()[0]
+        )
+        if owner_pid <= 0:
+            return False
+        exe = os.readlink(f"/proc/{owner_pid}/exe")
+        if exe.endswith(" (deleted)"):
+            exe = exe[:-10]
+        return os.path.basename(exe) == "gnome-shell"
     except Exception:
         return False
 
@@ -843,7 +903,10 @@ def _start_shell_prompt(
         if not has_owner:
             return None
 
-        if context.get("initial_state") == "wait_card" and not _shell_supports_wait_card(conn):
+        if context.get("require_shell_owner") and not _verify_shell_bus_owner(conn):
+            return SESSION_LOCKED_SENTINEL
+
+        if context.get("initial_state") in ("wait_card", "touch_auth") and not _shell_supports_wait_card(conn):
             return None
 
         prompt_id = conn.call_sync(
@@ -922,17 +985,29 @@ def run_shell_session(
     if conn is None:
         return None
 
-    waiting_card = str(context.get("initial_state") or "pin") == "wait_card"
+    init_state = str(context.get("initial_state") or "pin")
+    waiting_card = init_state in ("wait_card", "touch_auth")
     try:
         wait_timeout = max(timeout_secs, int(context.get("wait_timeout") or 60))
     except (TypeError, ValueError):
         wait_timeout = max(timeout_secs, 60)
 
-    start_timeout = wait_timeout if waiting_card else timeout_secs
+    start_timeout = timeout_secs if init_state == "touch_auth" else (wait_timeout if waiting_card else timeout_secs)
     prompt_id = _start_shell_prompt(conn, context, start_timeout)
     if not prompt_id:
         return None
+    if prompt_id == SESSION_LOCKED_SENTINEL:
+        if session_mode:
+            try:
+                sys.stdout.write(json.dumps({"action": "cancel"}) + "\n")
+                sys.stdout.flush()
+            except OSError:
+                pass
+        return 1
 
+    use_await_fd = _shell_supports_method(conn, "AwaitPinFd") and hasattr(
+        conn, "call_with_unix_fd_list"
+    )
     loop = GLib.MainLoop()
     state: dict[str, Any] = {
         "rc": 1,
@@ -942,14 +1017,25 @@ def run_shell_session(
         "stdin_eof": False,
         "stdin_buf": bytearray(),
         "stdin_watch_id": 0,
+        "pin_read_fd": -1,
         "cancellable": Gio.Cancellable(),
     }
+
+    def close_pin_read_fd() -> None:
+        r_fd = state["pin_read_fd"]
+        if r_fd >= 0:
+            state["pin_read_fd"] = -1
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
 
     def stop_loop(rc: int) -> None:
         if state["done"]:
             return
         state["done"] = True
         state["rc"] = rc
+        close_pin_read_fd()
         if state["stdin_watch_id"]:
             GLib.source_remove(state["stdin_watch_id"])
             state["stdin_watch_id"] = 0
@@ -963,11 +1049,37 @@ def run_shell_session(
     def start_await_pin() -> None:
         if state["done"]:
             return
+        close_pin_read_fd()
         call_timeout_ms = (
             (wait_timeout + timeout_secs + 15)
             if (session_mode or state["waiting_card"])
             else (max(5, timeout_secs) + 10)
         ) * 1000
+        if use_await_fd:
+            r_fd, w_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+            state["pin_read_fd"] = r_fd
+            fd_list = Gio.UnixFDList.new()
+            try:
+                fd_idx = fd_list.append(w_fd)
+            finally:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+            conn.call_with_unix_fd_list(
+                SHELL_BUS_NAME,
+                SHELL_OBJECT_PATH,
+                SHELL_IFACE_NAME,
+                "AwaitPinFd",
+                GLib.Variant("(sh)", (prompt_id, fd_idx)),
+                GLib.VariantType("(b)"),
+                Gio.DBusCallFlags.NO_AUTO_START,
+                call_timeout_ms,
+                fd_list,
+                state["cancellable"],
+                on_await_pin_fd_done,
+            )
+            return
         conn.call(
             SHELL_BUS_NAME,
             SHELL_OBJECT_PATH,
@@ -1010,27 +1122,43 @@ def run_shell_session(
                 stop_loop(1)
             return
 
-        if status == "wait_card":
+        if status in ("wait_card", "touch_auth"):
             state["waiting_card"] = True
             notice = str(reply.get("message") or "")
-            wait_secs = wait_timeout
+            default_wt = timeout_secs if status == "touch_auth" else wait_timeout
+            wait_secs = default_wt
             if reply.get("wait_timeout") is not None:
                 try:
                     wait_secs = max(5, int(reply["wait_timeout"]))
                 except (TypeError, ValueError):
-                    wait_secs = wait_timeout
+                    wait_secs = default_wt
             try:
-                conn.call_sync(
-                    SHELL_BUS_NAME,
-                    SHELL_OBJECT_PATH,
-                    SHELL_IFACE_NAME,
-                    "SetWaitingCard",
-                    GLib.Variant("(ssu)", (prompt_id, notice, wait_secs)),
-                    GLib.VariantType("(b)"),
-                    Gio.DBusCallFlags.NO_AUTO_START,
-                    2000,
-                    None,
-                )
+                if status == "touch_auth" and _shell_supports_method(conn, "SetTouchAuth"):
+                    title_msg = str(reply.get("title") or context.get("touch_label") or "")
+                    hint_msg = str(notice or context.get("touch_hint") or "")
+                    conn.call_sync(
+                        SHELL_BUS_NAME,
+                        SHELL_OBJECT_PATH,
+                        SHELL_IFACE_NAME,
+                        "SetTouchAuth",
+                        GLib.Variant("(sssu)", (prompt_id, title_msg, hint_msg, wait_secs)),
+                        GLib.VariantType("(b)"),
+                        Gio.DBusCallFlags.NO_AUTO_START,
+                        2000,
+                        None,
+                    )
+                else:
+                    conn.call_sync(
+                        SHELL_BUS_NAME,
+                        SHELL_OBJECT_PATH,
+                        SHELL_IFACE_NAME,
+                        "SetWaitingCard",
+                        GLib.Variant("(ssu)", (prompt_id, notice, wait_secs)),
+                        GLib.VariantType("(b)"),
+                        Gio.DBusCallFlags.NO_AUTO_START,
+                        2000,
+                        None,
+                    )
             except Exception:
                 _cancel_shell_prompt(conn, prompt_id)
                 stop_loop(1)
@@ -1083,6 +1211,10 @@ def run_shell_session(
                 chunk = b""
             if chunk:
                 state["stdin_buf"].extend(chunk)
+                if len(state["stdin_buf"]) > MAX_IPC_LINE_BYTES and b"\n" not in state["stdin_buf"]:
+                    _cancel_shell_prompt(conn, prompt_id)
+                    stop_loop(1)
+                    return GLib.SOURCE_REMOVE
                 while True:
                     nl = state["stdin_buf"].find(b"\n")
                     if nl == -1:
@@ -1129,17 +1261,7 @@ def run_shell_session(
 
         return GLib.SOURCE_CONTINUE
 
-    def on_await_pin_done(source: Gio.DBusConnection, res: Gio.AsyncResult) -> None:
-        if state["done"]:
-            return
-        try:
-            accepted, pin = source.call_finish(res).unpack()
-        except Exception:
-            if not state["done"]:
-                _cancel_shell_prompt(conn, prompt_id)
-                stop_loop(1)
-            return
-
+    def _handle_resolved_pin(accepted: bool, pin: str) -> None:
         if not accepted or not pin:
             if session_mode:
                 try:
@@ -1175,6 +1297,64 @@ def run_shell_session(
             except Exception:
                 pass
             stop_loop(1)
+
+    def on_await_pin_fd_done(source: Gio.DBusConnection, res: Gio.AsyncResult) -> None:
+        if state["done"]:
+            close_pin_read_fd()
+            return
+        r_fd = state["pin_read_fd"]
+        state["pin_read_fd"] = -1
+        try:
+            out_var, _out_fds = source.call_with_unix_fd_list_finish(res)
+            accepted = bool(out_var.unpack()[0])
+        except Exception:
+            if r_fd >= 0:
+                try:
+                    os.close(r_fd)
+                except OSError:
+                    pass
+            if not state["done"]:
+                _cancel_shell_prompt(conn, prompt_id)
+                stop_loop(1)
+            return
+
+        pin_bytes = bytearray()
+        if r_fd >= 0:
+            try:
+                while len(pin_bytes) < 1024:
+                    try:
+                        chunk = os.read(r_fd, 1024 - len(pin_bytes))
+                    except BlockingIOError:
+                        # Server wrote all PIN bytes before replying; original FD in GUnixFDList
+                        # may still await GC, so EAGAIN means all buffered bytes have been read.
+                        break
+                    if not chunk:
+                        break
+                    pin_bytes.extend(chunk)
+            except OSError:
+                accepted = False
+            finally:
+                try:
+                    os.close(r_fd)
+                except OSError:
+                    pass
+
+        pin_str = pin_bytes.decode("utf-8", errors="replace") if accepted else ""
+        for idx in range(len(pin_bytes)):
+            pin_bytes[idx] = 0
+        _handle_resolved_pin(accepted, pin_str)
+
+    def on_await_pin_done(source: Gio.DBusConnection, res: Gio.AsyncResult) -> None:
+        if state["done"]:
+            return
+        try:
+            accepted, pin = source.call_finish(res).unpack()
+        except Exception:
+            if not state["done"]:
+                _cancel_shell_prompt(conn, prompt_id)
+                stop_loop(1)
+            return
+        _handle_resolved_pin(bool(accepted), str(pin or ""))
 
     try:
         if session_mode:

@@ -1,8 +1,10 @@
 import logging
+import secrets
+import struct
 import time
 from enum import IntEnum
-from random import randint
-from typing import Optional, Callable, Dict, Tuple, List
+from threading import Event
+from typing import Any, Optional, Callable, Dict, Tuple, List
 
 from uhid import UHIDDevice, _ReportType, AsyncioBlockingUHID, Bus
 import fido2
@@ -10,29 +12,69 @@ from fido2.pcsc import CtapDevice, CTAPHID, CtapError, CtapPcscDevice, SW_SUCCES
 from fido2.ctap import STATUS
 try:
     from smartcard.pcsc.PCSCContext import PCSCContext
-except:
+    from smartcard.scard import SCARD_LEAVE_CARD, SCardReleaseContext
+except Exception:
     PCSCContext = None
-from smartcard.scard import SCardReleaseContext
+    SCARD_LEAVE_CARD = None
+    SCardReleaseContext = None
 
 
-# PatchedCtapPcscDevice._call_cbor below is adapted from Yubico/python-fido2
-# (fido2/pcsc.py), BSD-2-Clause License:
+# PatchedCtapPcscDevice (_chain_apdus and _call_cbor) below is adapted from
+# Yubico/python-fido2 (fido2/pcsc.py), BSD-2-Clause License:
 #   Copyright (c) 2019 Yubico AB
 #   Copyright (c) 2019 Oleg Moiseenko
 # See ../THIRD_PARTY_LICENSES.md for the full BSD-2-Clause license text.
 class PatchedCtapPcscDevice(CtapPcscDevice):
-    """CtapPcscDevice that falls back to P1=0x00 when a card rejects P1=0x80 (SW=6A86)."""
+    """CtapPcscDevice with P1=0x00 fallback (SW=6A86), SW=6Cxx Le retry, and empty SW=9100 keepalive safety."""
 
     _cbor_p1: int = 0x80
+
+    def connect(self) -> None:
+        if SCARD_LEAVE_CARD is not None:
+            try:
+                self._conn.connect(disposition=SCARD_LEAVE_CARD)
+            except TypeError:
+                self._conn.connect()
+        else:
+            self._conn.connect()
+        self._select()
+
+    def _chain_apdus(
+        self, cla: int, ins: int, p1: int, p2: int, data: bytes = b""
+    ) -> Tuple[bytes, int, int]:
+        if self.use_ext_apdu:
+            header = struct.pack("!BBBBBH", cla, ins, p1, p2, 0x00, len(data))
+            return self.apdu_exchange(header + data)
+
+        while len(data) > 250:
+            to_send, data = data[:250], data[250:]
+            header = struct.pack("!BBBBB", 0x10 | cla, ins, p1, p2, len(to_send))
+            resp, sw1, sw2 = self.apdu_exchange(header + to_send)
+            if (sw1, sw2) != SW_SUCCESS:
+                return resp, sw1, sw2
+
+        apdu = struct.pack("!BBBB", cla, ins, p1, p2)
+        if data:
+            apdu += struct.pack("!B", len(data)) + data
+        resp, sw1, sw2 = self.apdu_exchange(apdu + b"\x00")
+        if sw1 == 0x6C:
+            resp, sw1, sw2 = self.apdu_exchange(apdu + struct.pack("!B", sw2))
+        while sw1 == 0x61:
+            get_resp = b"\x00\xc0\x00\x00" + struct.pack("!B", sw2)
+            lres, sw1, sw2 = self.apdu_exchange(get_resp)
+            if sw1 == 0x6C:
+                lres, sw1, sw2 = self.apdu_exchange(b"\x00\xc0\x00\x00" + struct.pack("!B", sw2))
+            if len(resp) + len(lres) > MAX_APDU_RESP_LEN:
+                raise CtapError(CtapError.ERR.OTHER)
+            resp += lres
+        return resp, sw1, sw2
 
     def _call_cbor(
         self,
         data: bytes = b"",
-        event=None,
-        on_keepalive=None,
+        event: Optional[Event] = None,
+        on_keepalive: Any = None,
     ) -> bytes:
-        from threading import Event
-
         event = event or Event()
         resp, sw1, sw2 = self._chain_apdus(0x80, 0x10, self._cbor_p1, 0x00, data)
         if (sw1, sw2) == (0x6A, 0x86) and self._cbor_p1 == 0x80:
@@ -42,13 +84,22 @@ class PatchedCtapPcscDevice(CtapPcscDevice):
         last_ka = None
         while not event.is_set():
             while (sw1, sw2) == SW_UPDATE:
-                ka_status = STATUS(resp[0])
-                if on_keepalive and last_ka != ka_status:
-                    last_ka = ka_status
-                    on_keepalive(ka_status)
+                if event.is_set():
+                    raise CtapError(CtapError.ERR.KEEPALIVE_CANCEL)
+                if resp:
+                    try:
+                        ka_status = STATUS(resp[0])
+                    except ValueError:
+                        ka_status = None
+                    if on_keepalive and ka_status is not None and last_ka != ka_status:
+                        last_ka = ka_status
+                        on_keepalive(ka_status)
+                time.sleep(0.04)
+                if event.is_set():
+                    raise CtapError(CtapError.ERR.KEEPALIVE_CANCEL)
                 resp, sw1, sw2 = self._chain_apdus(0x80, 0x11, 0x00, 0x00)
 
-            if (sw1, sw2) != SW_SUCCESS:
+            if (sw1, sw2) != SW_SUCCESS or not resp:
                 raise CtapError(CtapError.ERR.OTHER)
 
             return resp
@@ -61,6 +112,10 @@ MAX_SIMULTANEOUS_CONNECTIONS = 100
 """How many simultaneous connections to allow open at one time."""
 INACTIVITY_CLEANUP_SECONDS = 30.0
 """How many seconds a connection is allowed to remain idle before being closed."""
+MAX_CTAP_PAYLOAD_LEN = 7609
+"""Maximum CTAPHID message payload size per FIDO2 specification (64 - 7 + 128 * (64 - 5))."""
+MAX_APDU_RESP_LEN = 65536
+"""Maximum accumulated ISO7816-4 GET RESPONSE (0x61) payload length."""
 VID = 0x9999
 """USB vendor ID."""
 PID = 0x9999
@@ -93,9 +148,9 @@ def _wrap_call_with_device_obj(
 class CTAPHIDDevice:
     device: UHIDDevice
     """Underlying UHID device."""
-    chosen_device: Optional[CtapDevice] = None
-    """Mapping from channel strings to CTAP devices."""
-    channels_to_state: Dict[str, Tuple[CommandType, int, int, bytes, float]] = {}
+    chosen_device: Optional[CtapDevice]
+    """Connected PC/SC CTAP device."""
+    channels_to_state: Dict[str, Tuple[CommandType, int, int, bytes, float]]
     """
     Mapping from channel strings to receive buffer state.
 
@@ -104,11 +159,21 @@ class CTAPHIDDevice:
     2. The total length of the incoming request
     3. The sequence number of the most recently received packet (-1 for initial)
     4. The accumulated data received on the channel
+    5. Timestamp of last activity
     """
-    reference_count = 0
+    channel_cancel_events: Dict[str, Event]
+    """Per-channel cancellation events for in-flight CTAP CBOR calls."""
+    allocated_channels: Dict[str, float]
+    """Channels allocated via CTAPHID_INIT mapped to last-activity timestamp."""
+    reference_count: int
     """Number of open handles to the device: clear state when it hits zero."""
 
     def __init__(self):
+        self.chosen_device = None
+        self.channels_to_state = {}
+        self.channel_cancel_events = {}
+        self.allocated_channels = {}
+        self.reference_count = 0
         self.device = UHIDDevice(
             vid=VID,
             pid=PID,
@@ -168,7 +233,11 @@ class CTAPHIDDevice:
                     self.chosen_device.close()
 
                 # Release the PCSC context handle (actually closes the socket)
-                if PCSCContext is not None and PCSCContext.instance is not None:
+                if (
+                    PCSCContext is not None
+                    and SCardReleaseContext is not None
+                    and PCSCContext.instance is not None
+                ):
                     ctx = PCSCContext.instance
                     if hasattr(ctx, 'hcontext') and ctx.hcontext is not None:
                         SCardReleaseContext(ctx.hcontext)
@@ -188,8 +257,12 @@ class CTAPHIDDevice:
         if self.reference_count > 0:
             self.reference_count -= 1
         if self.reference_count == 0:
-            # Clear all state
+            # Clear all state and cancel any in-flight events
+            for ev in list(self.channel_cancel_events.values()):
+                ev.set()
+            self.channel_cancel_events = {}
             self.channels_to_state = {}
+            self.allocated_channels = {}
             self._close_pcsc_connection()
 
     def process_hid_message(self, buffer: List[int], report_type: _ReportType) -> None:
@@ -197,20 +270,38 @@ class CTAPHIDDevice:
         recvd_bytes = bytes(buffer)
         logging.debug(f"GOT MESSAGE (type {report_type}): {recvd_bytes.hex()}")
 
+        if len(recvd_bytes) < 6:
+            return
+        is_init_pkt = self.is_initial_packet(recvd_bytes)
+        if is_init_pkt and len(recvd_bytes) < 8:
+            return
+
         now = time.time()
         stale_channels = set()
         for channel, data in self.channels_to_state.items():
             if now - data[4] >= INACTIVITY_CLEANUP_SECONDS:
                 stale_channels.add(channel)
         for channel in stale_channels:
+            ev = self.channel_cancel_events.pop(channel, None)
+            if ev is not None:
+                ev.set()
             del self.channels_to_state[channel]
 
-        if self.is_initial_packet(recvd_bytes):
+        if is_init_pkt:
             packet_or_none = self.parse_initial_packet(recvd_bytes)
             if packet_or_none is None:
                 return
             channel, lc, cmd, data = packet_or_none
             channel_key = self.get_channel_key(channel)
+            if bytes(channel) == BROADCAST_CHANNEL:
+                if cmd != CommandType.INIT:
+                    self.send_error(channel, 0x0B)
+                    return
+            else:
+                if channel_key not in self.allocated_channels:
+                    self.send_error(channel, 0x0B)
+                    return
+                self.allocated_channels[channel_key] = now
             logging.debug(
                 f"CMD {cmd.name} CHANNEL {channel_key} len {lc} (recvd {len(data)}) data {data.hex()}"
             )
@@ -224,6 +315,8 @@ class CTAPHIDDevice:
             if channel_key not in self.channels_to_state:
                 self.send_error(channel, 0x0B)
                 return
+            if channel_key in self.allocated_channels:
+                self.allocated_channels[channel_key] = now
             cmd, lc, prev_seq, existing_data, _ = self.channels_to_state[channel_key]
             if seq != prev_seq + 1:
                 self.handle_cancel(channel, b"")
@@ -247,12 +340,15 @@ class CTAPHIDDevice:
         channel = buffer[1:5]
         cmd_byte = buffer[5] & 0x7F
         lc = (int(buffer[6]) << 8) + buffer[7]
-        data = buffer[8 : 8 + lc]
         try:
             cmd = CommandType(cmd_byte)
         except ValueError:
-            send.send_error(channel, 0x01)
+            self.send_error(channel, 0x01)
             return None
+        if lc > MAX_CTAP_PAYLOAD_LEN:
+            self.send_error(channel, 0x03)
+            return None
+        data = buffer[8 : 8 + lc]
         return channel, lc, cmd, data
 
     def is_initial_packet(self, buffer: bytes) -> bool:
@@ -264,10 +360,11 @@ class CTAPHIDDevice:
     def assign_channel_id(self) -> List[int]:
         """Create a new, random, channel ID."""
         for _ in range(10):
-            cid = [randint(0, 255) for _ in range(4)]
+            cid = list(secrets.token_bytes(4))
             if bytes(cid) in (b"\x00\x00\x00\x00", BROADCAST_CHANNEL):
                 continue
-            if self.get_channel_key(cid) in self.channels_to_state:
+            cid_key = self.get_channel_key(cid)
+            if cid_key in self.channels_to_state or cid_key in self.allocated_channels:
                 continue
             return cid
         raise ValueError("Unable to assign an unused channel ID!")
@@ -277,20 +374,39 @@ class CTAPHIDDevice:
         logging.debug(f"INIT on channel {channel}")
 
         if len(buffer) != 8:
-            self.send_error(BROADCAST_CHANNEL, 0x03)
+            self.send_error(channel, 0x03)
             return None
 
-        if channel == BROADCAST_CHANNEL:
-            if len(self.channels_to_state) > MAX_SIMULTANEOUS_CONNECTIONS:
-                self.send_error(channel, 0x06)
-                return None
+        now = time.time()
+        if bytes(channel) == BROADCAST_CHANNEL:
+            if len(self.allocated_channels) >= MAX_SIMULTANEOUS_CONNECTIONS:
+                expired = [
+                    ch_key
+                    for ch_key, ts in self.allocated_channels.items()
+                    if now - ts >= INACTIVITY_CLEANUP_SECONDS
+                ]
+                for ch_key in expired:
+                    self.allocated_channels.pop(ch_key, None)
+                    ev = self.channel_cancel_events.pop(ch_key, None)
+                    if ev is not None:
+                        ev.set()
+                    self.channels_to_state.pop(ch_key, None)
+                if len(self.allocated_channels) >= MAX_SIMULTANEOUS_CONNECTIONS:
+                    self.send_error(channel, 0x06)
+                    return None
 
             new_channel = self.assign_channel_id()
 
             ctap = self.get_pcsc_device(new_channel)
             if ctap is None:
                 return None
+            self.allocated_channels[self.get_channel_key(new_channel)] = time.time()
         else:
+            channel_key = self.get_channel_key(channel)
+            if channel_key not in self.allocated_channels:
+                self.send_error(channel, 0x0B)
+                return None
+            self.allocated_channels[channel_key] = now
             self.handle_cancel(channel, b"")
             ctap = self.get_pcsc_device(list(channel))
             if ctap is None:
@@ -342,16 +458,25 @@ class CTAPHIDDevice:
         ctap = self.get_pcsc_device(channel)
         if ctap is None:
             return None
+        channel_key = self.get_channel_key(channel)
+        cancel_event = Event()
+        self.channel_cancel_events[channel_key] = cancel_event
         logging.debug(f"Sending CBOR to device {ctap}: {buffer.hex()}")
         try:
-            res = ctap.call(cmd=CommandType.CBOR, data=buffer)
+            res = ctap.call(cmd=CommandType.CBOR, data=buffer, event=cancel_event)
             return res
         except CtapError as e:
             logging.info(f"Got CTAP error response from device: {e}")
             return bytes([e.code])
+        finally:
+            if self.channel_cancel_events.get(channel_key) is cancel_event:
+                self.channel_cancel_events.pop(channel_key, None)
 
     def handle_cancel(self, channel: List[int], buffer: bytes) -> Optional[bytes]:
         channel_key = self.get_channel_key(channel)
+        cancel_event = self.channel_cancel_events.pop(channel_key, None)
+        if cancel_event is not None:
+            cancel_event.set()
         if channel_key in self.channels_to_state:
             del self.channels_to_state[channel_key]
         return bytes()

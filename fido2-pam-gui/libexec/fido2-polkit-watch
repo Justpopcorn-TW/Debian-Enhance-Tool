@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -sP
+#!/usr/bin/python3 -EsP
 """Lightweight System D-Bus monitor tracking active Polkit authentication callers."""
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from gi.repository import Gio, GLib  # noqa: E402
 from fido2_process_info import (  # noqa: E402
     POLKIT_CONTEXT_PATH,
+    read_proc_ruid,
     snapshot_process_for_context,
 )
 
@@ -115,15 +116,25 @@ class PolkitDBusWatcher:
         if len(args) < 5:
             return
         subject, action_id, details, _flags, cancellation_id = args[:5]
+        sender_pid = self._get_bus_pid(sender) if sender else None
+        sender_uid = read_proc_ruid(sender_pid) if sender_pid else None
         pid: Optional[int] = None
         if isinstance(subject, (tuple, list)) and len(subject) == 2:
             kind, props = subject
             if kind == "unix-process" and isinstance(props, dict) and "pid" in props:
-                pid = int(props["pid"])
+                cand_pid = int(props["pid"])
+                if sender_uid == 0 or (sender_pid is not None and cand_pid == sender_pid):
+                    pid = cand_pid
+                else:
+                    pid = sender_pid
             elif kind == "system-bus-name" and isinstance(props, dict) and "name" in props:
-                pid = self._get_bus_pid(str(props["name"]))
-        if pid is None and sender:
-            pid = self._get_bus_pid(sender)
+                cand_pid = self._get_bus_pid(str(props["name"]))
+                if sender_uid == 0 or (sender_pid is not None and cand_pid == sender_pid):
+                    pid = cand_pid
+                else:
+                    pid = sender_pid
+        if pid is None:
+            pid = sender_pid
 
         snap = snapshot_process_for_context(pid) if pid else {}
         self.recent_checks.append(

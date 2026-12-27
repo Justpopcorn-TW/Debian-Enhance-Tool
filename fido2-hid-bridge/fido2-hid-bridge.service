@@ -5,11 +5,21 @@ Requires=pcscd.socket
 Wants=pcscd.service
 
 [Service]
-WorkingDirectory=/home/ilikepopcorn/文件/fidothing
-ExecStart=/home/ilikepopcorn/文件/fidothing/.venv/bin/fido2-hid-bridge
+WorkingDirectory=/opt/fido2-hid-bridge
+ExecStart=/opt/fido2-hid-bridge/.venv/bin/fido2-hid-bridge
 Type=simple
 Restart=on-failure
 RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+MemoryMax=128M
+RestrictAddressFamilies=AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

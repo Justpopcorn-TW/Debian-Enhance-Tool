@@ -1,12 +1,26 @@
 #ifndef FIDO2_PCSC_FIDO_H
 #define FIDO2_PCSC_FIDO_H
 
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <winscard.h>
 #include <wintypes.h>
+
+#define FIDO_DEFAULT_HIDRAW_SYSFS "/sys/class/hidraw"
+#define FIDO_VIRTUAL_BRIDGE_VID   0x9999UL
+#define FIDO_VIRTUAL_BRIDGE_PID   0x9999UL
+#define FIDO_HID_USAGE_PAGE       0xF1D0U
+#define FIDO_HID_USAGE_CTAPHID    0x01U
 
 enum fido_pcsc_state {
     FIDO_PCSC_NO_READER = 0,
@@ -22,6 +36,234 @@ static inline void fido_sleep_ms(long ms) {
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (ms % 1000) * 1000000L;
     (void)nanosleep(&ts, NULL);
+}
+
+/*
+ * Parse a USB HID 1.11 §6.2.2.2 report descriptor and verify whether it
+ * declares Usage Page 0xF1D0 (FIDO Alliance) paired with Usage 0x01 (CTAPHID).
+ */
+static inline int fido_parse_hid_report_descriptor_is_fido(const uint8_t *buf, size_t len) {
+    if (buf == NULL || len == 0) {
+        return 0;
+    }
+
+    static const size_t short_size_map[4] = { 0U, 1U, 2U, 4U };
+    uint32_t current_usage_page = 0;
+    int seen_local_usage_01 = 0;
+    size_t i = 0;
+
+    while (i < len) {
+        uint8_t prefix = buf[i];
+        if (prefix == 0xFEU) {
+            /* Long item: 0xFE, bDataSize, bLongItemTag, data[bDataSize] */
+            if (i + 3U > len) {
+                return 0;
+            }
+            size_t data_sz = (size_t)buf[i + 1U];
+            if (i + 3U + data_sz > len) {
+                return 0;
+            }
+            i += 3U + data_sz;
+            continue;
+        }
+
+        size_t data_sz = short_size_map[prefix & 0x03U];
+        if (i + 1U + data_sz > len) {
+            return 0;
+        }
+
+        uint8_t b_type = (prefix >> 2) & 0x03U;
+        uint8_t b_tag = (prefix >> 4) & 0x0FU;
+        uint32_t val = 0;
+        for (size_t b = 0; b < data_sz; b++) {
+            val |= ((uint32_t)buf[i + 1U + b]) << (8U * b);
+        }
+
+        if (b_type == 1U && b_tag == 0U) {
+            /* Global item: Usage Page */
+            current_usage_page = val;
+            if (current_usage_page == FIDO_HID_USAGE_PAGE && seen_local_usage_01) {
+                return 1;
+            }
+        } else if (b_type == 2U && b_tag == 0U) {
+            /* Local item: Usage */
+            if (data_sz == 4U) {
+                uint32_t ext_page = (val >> 16) & 0xFFFFU;
+                uint32_t ext_usage = val & 0xFFFFU;
+                if (ext_page == FIDO_HID_USAGE_PAGE && ext_usage == FIDO_HID_USAGE_CTAPHID) {
+                    return 1;
+                }
+            } else if (val == FIDO_HID_USAGE_CTAPHID) {
+                if (current_usage_page == FIDO_HID_USAGE_PAGE) {
+                    return 1;
+                }
+                seen_local_usage_01 = 1;
+            }
+        } else if (b_type == 0U) {
+            /* Main item resets local item state */
+            seen_local_usage_01 = 0;
+        }
+
+        i += 1U + data_sz;
+    }
+
+    return 0;
+}
+
+static inline int fido_is_valid_hidraw_name(const char *name) {
+    if (name == NULL || strncmp(name, "hidraw", 6) != 0 || name[6] == '\0') {
+        return 0;
+    }
+    for (size_t i = 6; name[i] != '\0'; i++) {
+        if (name[i] < '0' || name[i] > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline ssize_t fido_read_small_file(const char *path, uint8_t *buf, size_t max_len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        return -1;
+    }
+    size_t total = 0;
+    while (total < max_len) {
+        ssize_t nr = read(fd, buf + total, max_len - total);
+        if (nr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return -1;
+        }
+        if (nr == 0) {
+            break;
+        }
+        total += (size_t)nr;
+    }
+    close(fd);
+    return (ssize_t)total;
+}
+
+static inline int fido_parse_uevent_hid_id(
+    const char *uevent_text,
+    unsigned long *out_vid,
+    unsigned long *out_pid
+) {
+    const char *p = uevent_text;
+    while (*p != '\0') {
+        const char *line_end = strchr(p, '\n');
+        size_t line_len = (line_end != NULL) ? (size_t)(line_end - p) : strlen(p);
+        if (line_len > 7U && strncmp(p, "HID_ID=", 7) == 0) {
+            char id_buf[64];
+            size_t copy_len = line_len - 7U;
+            if (copy_len > 0 && p[7U + copy_len - 1U] == '\r') {
+                copy_len--;
+            }
+            if (copy_len > 0 && copy_len < sizeof(id_buf) &&
+                isxdigit((unsigned char)p[7U])) {
+                memcpy(id_buf, p + 7U, copy_len);
+                id_buf[copy_len] = '\0';
+
+                char *end1 = NULL;
+                char *end2 = NULL;
+                char *end3 = NULL;
+                errno = 0;
+                (void)strtoul(id_buf, &end1, 16);
+                if (errno == 0 && end1 != id_buf && *end1 == ':' &&
+                    isxdigit((unsigned char)end1[1])) {
+                    unsigned long vid = strtoul(end1 + 1, &end2, 16);
+                    if (errno == 0 && end2 != (end1 + 1) && *end2 == ':' &&
+                        isxdigit((unsigned char)end2[1])) {
+                        unsigned long pid = strtoul(end2 + 1, &end3, 16);
+                        if (errno == 0 && end3 != (end2 + 1) && *end3 == '\0') {
+                            *out_vid = vid;
+                            *out_pid = pid;
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (line_end == NULL) {
+            break;
+        }
+        p = line_end + 1;
+    }
+    return 0;
+}
+
+static inline int fido_has_physical_hid_device(const char *hidraw_sysfs) {
+    const char *sysfs_dir =
+        (hidraw_sysfs != NULL && hidraw_sysfs[0] != '\0') ? hidraw_sysfs : FIDO_DEFAULT_HIDRAW_SYSFS;
+
+    DIR *dir = opendir(sysfs_dir);
+    if (dir == NULL) {
+        return 0;
+    }
+
+    int found = 0;
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!fido_is_valid_hidraw_name(ent->d_name)) {
+            continue;
+        }
+
+        char uevent_path[PATH_MAX];
+        int n = snprintf(
+            uevent_path,
+            sizeof(uevent_path),
+            "%s/%s/device/uevent",
+            sysfs_dir,
+            ent->d_name
+        );
+        if (n <= 0 || (size_t)n >= sizeof(uevent_path)) {
+            continue;
+        }
+
+        uint8_t uevent_buf[4096];
+        ssize_t uevent_len = fido_read_small_file(uevent_path, uevent_buf, sizeof(uevent_buf) - 1U);
+        if (uevent_len <= 0) {
+            continue;
+        }
+        uevent_buf[uevent_len] = '\0';
+
+        unsigned long vid = 0;
+        unsigned long pid = 0;
+        if (!fido_parse_uevent_hid_id((const char *)uevent_buf, &vid, &pid)) {
+            continue;
+        }
+        if (vid == FIDO_VIRTUAL_BRIDGE_VID && pid == FIDO_VIRTUAL_BRIDGE_PID) {
+            continue;
+        }
+
+        char rdesc_path[PATH_MAX];
+        n = snprintf(
+            rdesc_path,
+            sizeof(rdesc_path),
+            "%s/%s/device/report_descriptor",
+            sysfs_dir,
+            ent->d_name
+        );
+        if (n <= 0 || (size_t)n >= sizeof(rdesc_path)) {
+            continue;
+        }
+
+        uint8_t rdesc_buf[4096];
+        ssize_t rdesc_len = fido_read_small_file(rdesc_path, rdesc_buf, sizeof(rdesc_buf));
+        if (rdesc_len <= 0) {
+            continue;
+        }
+
+        if (fido_parse_hid_report_descriptor_is_fido(rdesc_buf, (size_t)rdesc_len)) {
+            found = 1;
+            break;
+        }
+    }
+
+    closedir(dir);
+    return found;
 }
 
 static inline int fido_is_transient_connect_err(LONG rv) {
@@ -165,6 +407,16 @@ static inline enum fido_pcsc_state fido_probe_pcsc_state(int retry_powerup) {
     free(mszReaders);
     SCardReleaseContext(hContext);
     return result;
+}
+
+static inline enum fido_pcsc_state fido_probe_device_state(
+    int retry_powerup,
+    const char *hidraw_sysfs
+) {
+    if (fido_has_physical_hid_device(hidraw_sysfs)) {
+        return FIDO_PCSC_CARD_READY;
+    }
+    return fido_probe_pcsc_state(retry_powerup);
 }
 
 #endif /* FIDO2_PCSC_FIDO_H */

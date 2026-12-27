@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Debian-Enhance-Tool</vendor>
+  <icon_name>fido2-passkey-manager</icon_name>
+
+  <action id="org.debian-enhance.fido2-passkey-manager">
+    <description>Run Passkey Manager as root</description>
+    <description xml:lang="zh-Hant-TW">以 root 執行通行密鑰管理</description>
+    <description xml:lang="zh-Hans-CN">以 root 身份运行通行密钥管理</description>
+    <message>Authentication is required to manage system FIDO2 passkeys</message>
+    <message xml:lang="zh-Hant-TW">需要核對身分才能管理系統 FIDO2 通行密鑰</message>
+    <message xml:lang="zh-Hans-CN">需要身份验证才能管理系统 FIDO2 通行密钥</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/fido2-passkey-manager-ctl</annotate>
+  </action>
+</policyconfig>

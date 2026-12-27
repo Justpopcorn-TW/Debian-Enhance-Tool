@@ -1,0 +1,66 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+*.egg
+*.whl
+build/
+dist/
+.venv/
+venv/
+ENV/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+# C / Native build artifacts
+*.o
+*.obj
+*.so
+*.so.*
+*.a
+*.la
+*.lo
+*.out
+core
+core.*
+/fido2-pam-keyring/fido2-card-wait
+
+# GNOME Shell extensions
+gschemas.compiled
+*.shell-extension.zip
+
+# Local packages & logs
+*.deb
+*.rpm
+*.log
+
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*.swn
+*~
+*.bak
+*.orig
+*.rej
+
+# OS metadata
+.DS_Store
+.directory
+Thumbs.db

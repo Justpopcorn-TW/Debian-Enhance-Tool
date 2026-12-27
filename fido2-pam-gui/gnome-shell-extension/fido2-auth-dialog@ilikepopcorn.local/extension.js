@@ -1,6 +1,7 @@
 import AccountsService from 'gi://AccountsService';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import GioUnix from 'gi://GioUnix';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Pango from 'gi://Pango';
@@ -33,9 +34,21 @@ const IFACE_XML = `
       <arg type="b" name="accepted" direction="out"/>
       <arg type="s" name="pin" direction="out"/>
     </method>
+    <method name="AwaitPinFd">
+      <arg type="s" name="prompt_id" direction="in"/>
+      <arg type="h" name="write_fd" direction="in"/>
+      <arg type="b" name="accepted" direction="out"/>
+    </method>
     <method name="FinishAttempt">
       <arg type="s" name="prompt_id" direction="in"/>
       <arg type="b" name="ok" direction="in"/>
+      <arg type="s" name="error_msg" direction="in"/>
+      <arg type="b" name="done" direction="out"/>
+    </method>
+    <method name="FinishFieldAttempt">
+      <arg type="s" name="prompt_id" direction="in"/>
+      <arg type="b" name="ok" direction="in"/>
+      <arg type="s" name="field" direction="in"/>
       <arg type="s" name="error_msg" direction="in"/>
       <arg type="b" name="done" direction="out"/>
     </method>
@@ -47,6 +60,13 @@ const IFACE_XML = `
     <method name="SetWaitingCard">
       <arg type="s" name="prompt_id" direction="in"/>
       <arg type="s" name="notice_msg" direction="in"/>
+      <arg type="u" name="wait_timeout_secs" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="SetTouchAuth">
+      <arg type="s" name="prompt_id" direction="in"/>
+      <arg type="s" name="title_msg" direction="in"/>
+      <arg type="s" name="hint_msg" direction="in"/>
       <arg type="u" name="wait_timeout_secs" direction="in"/>
       <arg type="b" name="ok" direction="out"/>
     </method>
@@ -76,6 +96,8 @@ function _localizedLabels(lang) {
             viaPrefix: '來源',
             waitCardTitle: '請插入實體通行密鑰',
             waitCardHint: '偵測到讀卡機，插入實體通行密鑰後將自動切換至 PIN 碼輸入。',
+            touchTitle: '請觸碰實體通行密鑰',
+            touchHint: '請觸碰通行密鑰上的感應區或指紋辨識器以完成驗證。',
         };
     }
     if (lower.startsWith('zh_cn') || lower.startsWith('zh_sg') || lower.startsWith('zh_hans')) {
@@ -91,6 +113,8 @@ function _localizedLabels(lang) {
             viaPrefix: '来源',
             waitCardTitle: '请插入实体通行密钥',
             waitCardHint: '检测到读卡器，插入实体通行密钥后将自动切换至 PIN 码输入。',
+            touchTitle: '请触碰实体通行密钥',
+            touchHint: '请触碰通行密钥上的感应区或指纹识别器以完成验证。',
         };
     }
     return {
@@ -101,6 +125,8 @@ function _localizedLabels(lang) {
         viaPrefix: 'via',
         waitCardTitle: 'Insert your physical passkey',
         waitCardHint: 'Smartcard reader detected. Insert your physical passkey to continue.',
+        touchTitle: 'Touch your physical passkey',
+        touchHint: 'Touch the sensor or fingerprint reader on your physical passkey to authenticate.',
     };
 }
 
@@ -148,7 +174,10 @@ const Fido2PromptDialog = GObject.registerClass({
         this._ctx = ctx || {};
         this._labels = _localizedLabels(this._ctx.lang || '');
         this._timeoutSecs = Math.max(5, Number(timeoutSecs) || 30);
-        this._waitingCard = this._ctx.initial_state === 'wait_card';
+        const initState = this._ctx.initial_state || 'pin';
+        this._waitingCard = initState === 'wait_card' || initState === 'touch_auth';
+        this._dualMode = this._ctx.prompt_mode === 'dual_secret';
+        this._requireSecondary = this._dualMode && this._ctx.require_secondary !== false;
         this._terminated = false;
         this._awaitingVerify = false;
         this._timeoutId = 0;
@@ -258,11 +287,15 @@ const Fido2PromptDialog = GObject.registerClass({
             icon_size: 20,
             y_align: Clutter.ActorAlign.CENTER,
         }));
-        waitHeader.add_child(new St.Label({
+        const isTouchInit = initState === 'touch_auth';
+        this._waitTitleLabel = new St.Label({
             style_class: 'fido2-wait-card-title',
-            text: this._ctx.wait_card_label || this._labels.waitCardTitle,
+            text: isTouchInit
+                ? (this._ctx.touch_label || this._labels.touchTitle)
+                : (this._ctx.wait_card_label || this._labels.waitCardTitle),
             y_align: Clutter.ActorAlign.CENTER,
-        }));
+        });
+        waitHeader.add_child(this._waitTitleLabel);
         this._waitSpinner = new Animation.Spinner(16);
         this._waitSpinner.y_align = Clutter.ActorAlign.CENTER;
         waitHeader.add_child(this._waitSpinner);
@@ -270,7 +303,9 @@ const Fido2PromptDialog = GObject.registerClass({
 
         this._waitHintLabel = new St.Label({
             style_class: 'fido2-wait-card-hint',
-            text: this._ctx.wait_card_hint || this._labels.waitCardHint,
+            text: isTouchInit
+                ? (this._ctx.touch_hint || this._labels.touchHint)
+                : (this._ctx.wait_card_hint || this._labels.waitCardHint),
             x_align: Clutter.ActorAlign.CENTER,
         });
         this._waitHintLabel.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
@@ -284,15 +319,29 @@ const Fido2PromptDialog = GObject.registerClass({
             visible: !this._waitingCard,
         });
 
+        if (this._ctx.primary_label) {
+            const primaryLabel = new St.Label({
+                style_class: 'fido2-field-label',
+                text: String(this._ctx.primary_label),
+                x_align: Clutter.ActorAlign.CENTER,
+            });
+            this._passwordBox.add_child(primaryLabel);
+        }
+
         this._passwordEntry = new St.PasswordEntry({
             style_class: 'prompt-dialog-password-entry',
             text: '',
-            hint_text: this._labels.pinPlaceholder,
+            hint_text: this._ctx.primary_placeholder || this._labels.pinPlaceholder,
             can_focus: true,
             x_align: Clutter.ActorAlign.CENTER,
         });
         ShellEntry.addContextMenu(this._passwordEntry);
-        this._passwordEntry.clutter_text.connect('activate', () => this._onSubmit());
+        this._passwordEntry.clutter_text.connect('activate', () => {
+            if (this._secondaryEntry)
+                this._secondaryEntry.grab_key_focus();
+            else
+                this._onSubmit();
+        });
         this._passwordEntry.bind_property(
             'reactive',
             this._passwordEntry.clutter_text,
@@ -301,8 +350,44 @@ const Fido2PromptDialog = GObject.registerClass({
         );
         this._passwordBox.add_child(this._passwordEntry);
 
+        this._secondaryEntry = null;
+        if (this._requireSecondary) {
+            if (this._ctx.secondary_label) {
+                const secondaryLabel = new St.Label({
+                    style_class: 'fido2-field-label',
+                    text: String(this._ctx.secondary_label),
+                    x_align: Clutter.ActorAlign.CENTER,
+                });
+                this._passwordBox.add_child(secondaryLabel);
+            }
+            this._secondaryEntry = new St.PasswordEntry({
+                style_class: 'prompt-dialog-password-entry fido2-secondary-entry',
+                text: '',
+                hint_text: this._ctx.secondary_placeholder || this._labels.pinPlaceholder,
+                can_focus: true,
+                x_align: Clutter.ActorAlign.CENTER,
+            });
+            ShellEntry.addContextMenu(this._secondaryEntry);
+            this._secondaryEntry.clutter_text.connect('activate', () => this._onSubmit());
+            this._secondaryEntry.bind_property(
+                'reactive',
+                this._secondaryEntry.clutter_text,
+                'editable',
+                GObject.BindingFlags.SYNC_CREATE
+            );
+            this._passwordBox.add_child(this._secondaryEntry);
+        }
+
         const warningBox = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL});
         warningBox.add_child(new ShellEntry.CapsLockWarning());
+
+        this._infoMessageLabel = new St.Label({
+            style_class: 'fido2-info-label',
+            visible: false,
+        });
+        this._infoMessageLabel.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        this._infoMessageLabel.clutter_text.line_wrap = true;
+        warningBox.add_child(this._infoMessageLabel);
 
         this._errorMessageLabel = new St.Label({
             style_class: 'prompt-dialog-error-label',
@@ -322,12 +407,12 @@ const Fido2PromptDialog = GObject.registerClass({
         this.contentLayout.add_child(bodyContent);
 
         this._cancelButton = this.addButton({
-            label: this._labels.usePassword,
+            label: this._ctx.cancel_label || this._labels.usePassword,
             action: () => this.cancel(),
             key: Clutter.KEY_Escape,
         });
         this._okButton = this.addButton({
-            label: this._labels.authenticate,
+            label: this._ctx.submit_label || this._labels.authenticate,
             action: () => this._onSubmit(),
         });
         this._okButton.reactive = false;
@@ -339,10 +424,19 @@ const Fido2PromptDialog = GObject.registerClass({
             GObject.BindingFlags.SYNC_CREATE
         );
 
-        this._passwordEntry.clutter_text.connect('text-changed', text => {
-            if (!this._waitingCard && !this._awaitingVerify)
-                this._okButton.reactive = text.get_text().length > 0;
-        });
+        const updateSubmitSensitivity = () => {
+            if (this._waitingCard || this._awaitingVerify) {
+                this._okButton.reactive = false;
+                return;
+            }
+            const hasPrimary = this._passwordEntry.get_text().length > 0;
+            const hasSecondary = !this._secondaryEntry || this._secondaryEntry.get_text().length > 0;
+            this._okButton.reactive = hasPrimary && hasSecondary;
+        };
+
+        this._passwordEntry.clutter_text.connect('text-changed', updateSubmitSensitivity);
+        if (this._secondaryEntry)
+            this._secondaryEntry.clutter_text.connect('text-changed', updateSubmitSensitivity);
 
         if (!this._waitingCard)
             this.setInitialKeyFocus(this._passwordEntry);
@@ -435,6 +529,7 @@ const Fido2PromptDialog = GObject.registerClass({
         this._waitingCard = false;
         this._awaitingVerify = false;
         this._waitSpinner.stop();
+        this._waitTitleLabel.text = this._ctx.wait_card_label || this._labels.waitCardTitle;
         this._waitHintLabel.remove_style_class_name('fido2-wait-card-notice');
         this._waitHintLabel.text = this._ctx.wait_card_hint || this._labels.waitCardHint;
         this._waitCardBox.hide();
@@ -459,6 +554,7 @@ const Fido2PromptDialog = GObject.registerClass({
         this._passwordBox.hide();
         this._okButton.hide();
         this._okButton.reactive = false;
+        this._waitTitleLabel.text = this._ctx.wait_card_label || this._labels.waitCardTitle;
         const notice = String(noticeMsg || '');
         if (notice) {
             this._waitHintLabel.text = notice;
@@ -473,7 +569,27 @@ const Fido2PromptDialog = GObject.registerClass({
         this._armTimeout(this._timeoutSecs);
     }
 
-    showRetryError(errorMsg) {
+    setTouchAuth(titleMsg, hintMsg, waitTimeoutSecs) {
+        if (this._terminated)
+            return;
+        this._waitingCard = true;
+        this._awaitingVerify = false;
+        this._passwordEntry.set_text('');
+        this._errorMessageLabel.text = '';
+        this._errorMessageLabel.hide();
+        this._passwordBox.hide();
+        this._okButton.hide();
+        this._okButton.reactive = false;
+        this._waitTitleLabel.text = String(titleMsg || this._ctx.touch_label || this._labels.touchTitle);
+        this._waitHintLabel.text = String(hintMsg || this._ctx.touch_hint || this._labels.touchHint);
+        this._waitHintLabel.remove_style_class_name('fido2-wait-card-notice');
+        this._waitCardBox.show();
+        this._waitSpinner.play();
+        this._timeoutSecs = Math.max(5, Number(waitTimeoutSecs) || 30);
+        this._armTimeout(this._timeoutSecs);
+    }
+
+    showRetryError(errorMsg, field = '') {
         if (this._terminated)
             return;
         this._waitingCard = false;
@@ -482,26 +598,57 @@ const Fido2PromptDialog = GObject.registerClass({
         this._passwordBox.show();
         this._okButton.show();
         this._awaitingVerify = false;
+        if (this._infoMessageLabel) {
+            this._infoMessageLabel.text = '';
+            this._infoMessageLabel.hide();
+        }
         this._errorMessageLabel.text = String(errorMsg);
         this._errorMessageLabel.show();
-        this._passwordEntry.set_text('');
+
+        const targetSecondary = this._secondaryEntry && (field === 'pin' || field === 'secondary');
         this._passwordEntry.reactive = true;
-        this._okButton.reactive = false;
-        this._passwordEntry.grab_key_focus();
-        wiggle(this._passwordEntry);
+        if (this._secondaryEntry)
+            this._secondaryEntry.reactive = true;
+
+        if (targetSecondary) {
+            this._secondaryEntry.set_text('');
+            this._okButton.reactive = false;
+            this._secondaryEntry.grab_key_focus();
+            wiggle(this._secondaryEntry);
+        } else {
+            this._passwordEntry.set_text('');
+            this._okButton.reactive = false;
+            this._passwordEntry.grab_key_focus();
+            wiggle(this._passwordEntry);
+        }
     }
 
     _onSubmit() {
         if (this._terminated || this._waitingCard || this._awaitingVerify)
             return;
-        const pin = this._passwordEntry.get_text();
-        if (!pin)
+        const primary = this._passwordEntry.get_text();
+        if (!primary)
             return;
+        let payload = primary;
+        if (this._dualMode) {
+            const secondary = this._secondaryEntry ? this._secondaryEntry.get_text() : '';
+            if (this._requireSecondary && !secondary)
+                return;
+            payload = JSON.stringify({password: primary, pin: secondary});
+        }
         this._awaitingVerify = true;
         this._clearTimeout();
         this._passwordEntry.reactive = false;
+        if (this._secondaryEntry)
+            this._secondaryEntry.reactive = false;
         this._okButton.reactive = false;
-        this.emit('pin-submitted', pin);
+        this._errorMessageLabel.text = '';
+        this._errorMessageLabel.hide();
+        if (this._infoMessageLabel && this._ctx.verifying_label) {
+            this._infoMessageLabel.text = String(this._ctx.verifying_label);
+            this._infoMessageLabel.show();
+        }
+        this.emit('pin-submitted', payload);
     }
 
     cancel() {
@@ -552,12 +699,46 @@ const Fido2PromptDialog = GObject.registerClass({
     }
 });
 
+const SESSION_LOCKED_SENTINEL = '__SESSION_LOCKED__';
+const GATE_TOKEN_DIR = '/run/fido2-pam-gate';
+
+function _verifyRootGateToken(ctx) {
+    const token = typeof ctx?.gate_token === 'string' ? ctx.gate_token : '';
+    if (!/^[0-9a-f]{64}$/.test(token))
+        return false;
+    try {
+        const tokenPath = `${GATE_TOKEN_DIR}/auth-${token}`;
+        const gfile = Gio.File.new_for_path(tokenPath);
+        const info = gfile.query_info(
+            'standard::type,unix::uid',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+            null
+        );
+        if (info.get_file_type() !== Gio.FileType.REGULAR)
+            return false;
+        if (info.get_attribute_uint32('unix::uid') !== 0)
+            return false;
+        const [ok, rawBytes] = gfile.load_contents(null);
+        if (!ok)
+            return false;
+        const parsed = JSON.parse(new TextDecoder('utf-8').decode(rawBytes));
+        if (!parsed || parsed.token !== token)
+            return false;
+        if (parsed.username !== GLib.get_user_name())
+            return false;
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 export default class Fido2AuthDialogExtension extends Extension {
     enable() {
-        this._promptSeq = 0;
         this._activePromptId = null;
+        this._activeSender = null;
         this._activeDialog = null;
         this._pendingAwaitInv = null;
+        this._pendingAwaitFdStream = null;
         this._bufferedPin = null;
         this._senderWatchId = 0;
         this._dbusImpl = Gio.DBusExportedObject.wrapJSObject(IFACE_XML, this);
@@ -590,6 +771,17 @@ export default class Fido2AuthDialogExtension extends Extension {
         }
     }
 
+    _isAuthorizedCall(promptId, invocation) {
+        const sender = invocation.get_sender();
+        return Boolean(
+            this._activeDialog &&
+            this._activePromptId &&
+            promptId === this._activePromptId &&
+            this._activeSender &&
+            sender === this._activeSender
+        );
+    }
+
     PingAsync(_params, invocation) {
         invocation.return_value(new GLib.Variant('(b)', [true]));
     }
@@ -598,7 +790,7 @@ export default class Fido2AuthDialogExtension extends Extension {
         const [contextJson, timeoutSecs] = params;
 
         if (Main.sessionMode.isLocked) {
-            invocation.return_value(new GLib.Variant('(s)', ['']));
+            invocation.return_value(new GLib.Variant('(s)', [SESSION_LOCKED_SENTINEL]));
             return;
         }
 
@@ -611,31 +803,39 @@ export default class Fido2AuthDialogExtension extends Extension {
             ctx = {};
         }
 
+        if (!_verifyRootGateToken(ctx)) {
+            invocation.return_value(new GLib.Variant('(s)', ['']));
+            return;
+        }
+
+        const sender = invocation.get_sender();
+        if (!sender) {
+            invocation.return_value(new GLib.Variant('(s)', ['']));
+            return;
+        }
+
         this._teardownActivePrompt();
 
-        this._promptSeq += 1;
-        const promptId = `fido2-prompt-${this._promptSeq}`;
+        const promptId = GLib.uuid_string_random();
         const dialog = new Fido2PromptDialog(ctx, timeoutSecs);
 
         this._activePromptId = promptId;
+        this._activeSender = sender;
         this._activeDialog = dialog;
 
-        const sender = invocation.get_sender();
-        if (sender) {
-            this._senderWatchId = Gio.DBus.session.signal_subscribe(
-                'org.freedesktop.DBus',
-                'org.freedesktop.DBus',
-                'NameOwnerChanged',
-                '/org/freedesktop/DBus',
-                sender,
-                Gio.DBusSignalFlags.NONE,
-                (_conn, _s, _p, _i, _sig, sigParams) => {
-                    const [name, _oldOwner, newOwner] = sigParams.deepUnpack();
-                    if (name === sender && newOwner === '' && this._activeDialog === dialog)
-                        this._teardownActivePrompt();
-                }
-            );
-        }
+        this._senderWatchId = Gio.DBus.session.signal_subscribe(
+            'org.freedesktop.DBus',
+            'org.freedesktop.DBus',
+            'NameOwnerChanged',
+            '/org/freedesktop/DBus',
+            sender,
+            Gio.DBusSignalFlags.NONE,
+            (_conn, _s, _p, _i, _sig, sigParams) => {
+                const [name, _oldOwner, newOwner] = sigParams.deepUnpack();
+                if (name === sender && newOwner === '' && this._activeDialog === dialog)
+                    this._teardownActivePrompt();
+            }
+        );
 
         dialog.connect('pin-submitted', (_dlg, pin) => {
             if (this._activeDialog !== dialog)
@@ -659,7 +859,7 @@ export default class Fido2AuthDialogExtension extends Extension {
 
     AwaitPinAsync(params, invocation) {
         const [promptId] = params;
-        if (!this._activeDialog || this._activePromptId !== promptId) {
+        if (!this._isAuthorizedCall(promptId, invocation) || this._pendingAwaitInv) {
             invocation.return_value(new GLib.Variant('(bs)', [false, '']));
             return;
         }
@@ -669,17 +869,84 @@ export default class Fido2AuthDialogExtension extends Extension {
             invocation.return_value(new GLib.Variant('(bs)', [true, pin]));
             return;
         }
-        if (this._pendingAwaitInv)
-            this._resolvePendingAwait(false, '');
 
         this._pendingAwaitInv = invocation;
+        this._pendingAwaitFdStream = null;
+        this._activeDialog.armAwaitTimeout();
+    }
+
+    AwaitPinFdAsync(params, invocation) {
+        const [promptId, fdIndex] = params;
+        let outStream = null;
+        try {
+            const fdList = invocation.get_message().get_unix_fd_list();
+            if (fdList) {
+                const StreamCls = GioUnix?.OutputStream ?? Gio.UnixOutputStream;
+                const stolen = typeof fdList.steal_fds === 'function' ? fdList.steal_fds() : null;
+                if (stolen && fdIndex >= 0 && fdIndex < stolen.length) {
+                    const rawFd = stolen[fdIndex];
+                    for (let idx = 0; idx < stolen.length; idx++) {
+                        if (idx !== fdIndex && stolen[idx] >= 0) {
+                            try {
+                                StreamCls.new(stolen[idx], true).close(null);
+                            } catch {
+                                // Ignore extra FD close errors
+                            }
+                        }
+                    }
+                    if (rawFd >= 0)
+                        outStream = StreamCls.new(rawFd, true);
+                } else {
+                    const rawFd = fdList.get(fdIndex);
+                    if (rawFd >= 0)
+                        outStream = StreamCls.new(rawFd, true);
+                }
+            }
+        } catch {
+            outStream = null;
+        }
+
+        if (!outStream || !this._isAuthorizedCall(promptId, invocation) || this._pendingAwaitInv) {
+            if (outStream) {
+                try {
+                    outStream.close(null);
+                } catch {
+                    // Ignore close errors
+                }
+            }
+            invocation.return_value(new GLib.Variant('(b)', [false]));
+            return;
+        }
+
+        if (this._bufferedPin !== null) {
+            const pin = this._bufferedPin;
+            this._bufferedPin = null;
+            let wrote = false;
+            try {
+                const bytes = new TextEncoder().encode(String(pin));
+                outStream.write_all(bytes, null);
+                outStream.close(null);
+                wrote = true;
+            } catch {
+                try {
+                    outStream.close(null);
+                } catch {
+                    // Ignore
+                }
+            }
+            invocation.return_value(new GLib.Variant('(b)', [wrote]));
+            return;
+        }
+
+        this._pendingAwaitInv = invocation;
+        this._pendingAwaitFdStream = outStream;
         this._activeDialog.armAwaitTimeout();
     }
 
     FinishAttemptAsync(params, invocation) {
         const [promptId, ok, errorMsg] = params;
-        if (!this._activeDialog || this._activePromptId !== promptId) {
-            invocation.return_value(new GLib.Variant('(b)', [true]));
+        if (!this._isAuthorizedCall(promptId, invocation)) {
+            invocation.return_value(new GLib.Variant('(b)', [false]));
             return;
         }
 
@@ -698,9 +965,31 @@ export default class Fido2AuthDialogExtension extends Extension {
         invocation.return_value(new GLib.Variant('(b)', [false]));
     }
 
+    FinishFieldAttemptAsync(params, invocation) {
+        const [promptId, ok, field, errorMsg] = params;
+        if (!this._isAuthorizedCall(promptId, invocation)) {
+            invocation.return_value(new GLib.Variant('(b)', [false]));
+            return;
+        }
+
+        const dialog = this._activeDialog;
+        if (ok || !errorMsg) {
+            this._bufferedPin = null;
+            this._resolvePendingAwait(false, '');
+            this._clearActiveTracking(dialog);
+            dialog.closeSuccess();
+            invocation.return_value(new GLib.Variant('(b)', [true]));
+            return;
+        }
+
+        this._bufferedPin = null;
+        dialog.showRetryError(errorMsg, String(field || ''));
+        invocation.return_value(new GLib.Variant('(b)', [false]));
+    }
+
     SetCardReadyAsync(params, invocation) {
         const [promptId, pinTimeoutSecs] = params;
-        if (!this._activeDialog || this._activePromptId !== promptId) {
+        if (!this._isAuthorizedCall(promptId, invocation)) {
             invocation.return_value(new GLib.Variant('(b)', [false]));
             return;
         }
@@ -710,7 +999,7 @@ export default class Fido2AuthDialogExtension extends Extension {
 
     SetWaitingCardAsync(params, invocation) {
         const [promptId, noticeMsg, waitTimeoutSecs] = params;
-        if (!this._activeDialog || this._activePromptId !== promptId) {
+        if (!this._isAuthorizedCall(promptId, invocation)) {
             invocation.return_value(new GLib.Variant('(b)', [false]));
             return;
         }
@@ -719,10 +1008,24 @@ export default class Fido2AuthDialogExtension extends Extension {
         invocation.return_value(new GLib.Variant('(b)', [true]));
     }
 
+    SetTouchAuthAsync(params, invocation) {
+        const [promptId, titleMsg, hintMsg, waitTimeoutSecs] = params;
+        if (!this._isAuthorizedCall(promptId, invocation)) {
+            invocation.return_value(new GLib.Variant('(b)', [false]));
+            return;
+        }
+        this._bufferedPin = null;
+        this._activeDialog.setTouchAuth(titleMsg, hintMsg, waitTimeoutSecs);
+        invocation.return_value(new GLib.Variant('(b)', [true]));
+    }
+
     CancelPromptAsync(params, invocation) {
         const [promptId] = params;
-        if (this._activeDialog && this._activePromptId === promptId)
-            this._teardownActivePrompt();
+        if (!this._isAuthorizedCall(promptId, invocation)) {
+            invocation.return_value(new GLib.Variant('(b)', [false]));
+            return;
+        }
+        this._teardownActivePrompt();
         invocation.return_value(new GLib.Variant('(b)', [true]));
     }
 
@@ -730,7 +1033,32 @@ export default class Fido2AuthDialogExtension extends Extension {
         if (!this._pendingAwaitInv)
             return;
         const inv = this._pendingAwaitInv;
+        const outStream = this._pendingAwaitFdStream;
         this._pendingAwaitInv = null;
+        this._pendingAwaitFdStream = null;
+        if (outStream) {
+            let ok = Boolean(accepted);
+            try {
+                if (ok && pin) {
+                    const bytes = new TextEncoder().encode(String(pin));
+                    outStream.write_all(bytes, null);
+                }
+                outStream.close(null);
+            } catch {
+                ok = false;
+                try {
+                    outStream.close(null);
+                } catch {
+                    // Ignore
+                }
+            }
+            try {
+                inv.return_value(new GLib.Variant('(b)', [ok]));
+            } catch {
+                // Caller may already have disconnected
+            }
+            return;
+        }
         try {
             inv.return_value(new GLib.Variant('(bs)', [Boolean(accepted), String(pin || '')]));
         } catch {
@@ -743,6 +1071,7 @@ export default class Fido2AuthDialogExtension extends Extension {
             return;
         this._activeDialog = null;
         this._activePromptId = null;
+        this._activeSender = null;
         this._bufferedPin = null;
         if (this._senderWatchId) {
             Gio.DBus.session.signal_unsubscribe(this._senderWatchId);

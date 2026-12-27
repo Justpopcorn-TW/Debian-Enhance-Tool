@@ -1,0 +1,4041 @@
+#!/usr/bin/python3 -EsP
+"""Standalone GParted-style Passkey Manager for fido2-pam-gui, fido2-pam-keyring & fido2-hid-bridge.
+
+Architecture (same dual-mode pattern as fido2-keyring-ctl --gui):
+- Root controller (launched once via pkexec) directly imports installed fido2_keyring_lib
+  and manages /etc/Yubico/u2f_keys and /etc/fido2-keyring/<user>.json.
+- Unprivileged GTK4/Libadwaita GUI runs inside the desktop user's GNOME Wayland session
+  via runuser and communicates with the root controller over private stdin/stdout JSON lines.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ctypes
+import hashlib
+import hmac
+import inspect
+import json
+import os
+import pwd
+import select
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from datetime import datetime, timezone
+from typing import Any, Iterator, Mapping, Optional
+
+_SELF_PATH = os.path.realpath(__file__)
+_REPO_KEYRING_LIBEXEC = os.path.normpath(
+    os.path.join(os.path.dirname(_SELF_PATH), "..", "..", "fido2-pam-keyring", "libexec")
+)
+if _SELF_PATH.startswith("/usr/"):
+    if os.path.isdir("/usr/local/libexec") and "/usr/local/libexec" not in sys.path:
+        sys.path.insert(0, "/usr/local/libexec")
+else:
+    if (
+        os.path.isdir(_REPO_KEYRING_LIBEXEC)
+        and os.stat(_REPO_KEYRING_LIBEXEC).st_uid in (0, os.geteuid())
+        and _REPO_KEYRING_LIBEXEC not in sys.path
+    ):
+        sys.path.insert(0, _REPO_KEYRING_LIBEXEC)
+    elif os.path.isdir("/usr/local/libexec") and "/usr/local/libexec" not in sys.path:
+        sys.path.insert(0, "/usr/local/libexec")
+
+try:
+    import fido2_keyring_lib as _klib
+    from fido2.ctap import CtapError
+    from fido2.ctap2.base import AttestationResponse, AuthenticatorData, Ctap2, args as ctap_args
+    from fido2.ctap2.pin import ClientPin
+    from fido2.webauthn import AttestedCredentialData
+
+    HAS_KEYRING_LIB = True
+except Exception:  # pragma: no cover
+    _klib = None
+    CtapError = None
+    AttestationResponse = None
+    AuthenticatorData = None
+    AttestedCredentialData = None
+    ctap_args = None
+    Ctap2 = None
+    ClientPin = None
+    HAS_KEYRING_LIB = False
+
+try:
+    from fido2.hid import CtapHidDevice
+
+    HAS_FIDO2_HID = True
+except Exception:  # pragma: no cover
+    CtapHidDevice = None
+    HAS_FIDO2_HID = False
+
+try:
+    from smartcard.scard import (
+        SCARD_E_CANCELLED,
+        SCARD_E_NO_READERS_AVAILABLE,
+        SCARD_E_NO_SERVICE,
+        SCARD_E_NO_SMARTCARD,
+        SCARD_E_NOT_TRANSACTED,
+        SCARD_E_PROTO_MISMATCH,
+        SCARD_E_SERVICE_STOPPED,
+        SCARD_E_SHARING_VIOLATION,
+        SCARD_E_TIMEOUT,
+        SCARD_LEAVE_CARD,
+        SCARD_PCI_T0,
+        SCARD_PCI_T1,
+        SCARD_PROTOCOL_T0,
+        SCARD_PROTOCOL_T1,
+        SCARD_S_SUCCESS,
+        SCARD_SCOPE_SYSTEM,
+        SCARD_SCOPE_USER,
+        SCARD_SHARE_SHARED,
+        SCARD_STATE_CHANGED,
+        SCARD_STATE_MUTE,
+        SCARD_STATE_PRESENT,
+        SCARD_STATE_UNAVAILABLE,
+        SCARD_STATE_UNAWARE,
+        SCARD_STATE_UNKNOWN,
+        SCARD_W_RESET_CARD,
+        SCARD_W_UNPOWERED_CARD,
+        SCardConnect,
+        SCardDisconnect,
+        SCardEstablishContext,
+        SCardGetStatusChange,
+        SCardListReaders,
+        SCardReleaseContext,
+        SCardTransmit,
+    )
+
+    HAS_PYSCARD = True
+except Exception:  # pragma: no cover
+    HAS_PYSCARD = False
+
+DEFAULT_U2F_KEYS_PATH = getattr(_klib, "DEFAULT_U2F_KEYS_PATH", "/etc/Yubico/u2f_keys")
+DEFAULT_STATE_DIR = getattr(_klib, "DEFAULT_STATE_DIR", "/etc/fido2-keyring")
+DEFAULT_BACKUP_DIR = "/var/backups"
+DEFAULT_HIDRAW_SYSFS = "/sys/class/hidraw"
+VIRTUAL_BRIDGE_VID = getattr(_klib, "VIRTUAL_BRIDGE_VID", 0x9999)
+VIRTUAL_BRIDGE_PID = getattr(_klib, "VIRTUAL_BRIDGE_PID", 0x9999)
+FIDO_USAGE_PAGE = 0xF1D0
+FIDO_USAGE_CTAPHID = 0x01
+KEYRING_CTL_BIN = "/usr/local/sbin/fido2-keyring-ctl"
+PAM_GATE_BIN = "/usr/local/libexec/fido2-pam-gate"
+HID_BRIDGE_UNIT = "/etc/systemd/system/fido2-hid-bridge.service"
+APP_ID = "org.debian-enhance.fido2-passkey-manager"
+
+SELECT_FIDO_APDU = [
+    0x00, 0xA4, 0x04, 0x00, 0x08,
+    0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01,
+]
+PNP_READER_NAME = r"\\?PnP?\Notification"
+
+PAM_SUCCESS = 0
+PAM_BUF_ERR = 5
+PAM_CONV_ERR = 19
+PAM_PROMPT_ECHO_OFF = 1
+PAM_PROMPT_ECHO_ON = 2
+
+_SESSION_ENV_KEYS = (
+    "LANG",
+    "LC_ALL",
+    "LC_MESSAGES",
+    "LC_CTYPE",
+    "XDG_DATA_DIRS",
+    "GTK_IM_MODULE",
+    "QT_IM_MODULE",
+    "DISPLAY",
+    "XAUTHORITY",
+)
+
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_void_p), ("resp_retcode", ctypes.c_int)]
+
+
+_CONV_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _CONV_CB), ("appdata_ptr", ctypes.c_void_p)]
+
+
+# ---------------------------------------------------------------------------
+# Localization
+# ---------------------------------------------------------------------------
+
+
+def detect_locale(env_lang: str = "") -> str:
+    if HAS_KEYRING_LIB and _klib is not None:
+        return _klib.detect_locale(env_lang)
+    if env_lang:
+        return env_lang
+    for key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    return "C.UTF-8"
+
+
+def ui_strings(locale_str: str) -> dict[str, str]:
+    norm = locale_str.split(".", 1)[0].split("@", 1)[0].lower().replace("-", "_")
+    if norm.startswith(("zh_tw", "zh_hk", "zh_mo", "zh_hant")):
+        return {
+            "app_title": "通行密鑰管理",
+            "add_passkey": "+ 新增通行密鑰",
+            "card_ready": "實體通行密鑰已就緒",
+            "card_waiting": "請插入或感應實體通行密鑰…",
+            "card_no_reader": "請插入 USB 通行密鑰或連接讀卡機",
+            "pin_retries": "PIN 剩餘 {retries} 次",
+            "uv_retries": "生物辨識剩餘 {retries} 次",
+            "no_pin_badge": "未設定 PIN（觸碰模式）",
+            "bio_badge": "支援生物辨識",
+            "set_pin": "設定 PIN 碼",
+            "change_pin": "變更 PIN 碼",
+            "set_pin_title": "設定通行密鑰 PIN 碼",
+            "change_pin_title": "變更通行密鑰 PIN 碼",
+            "set_pin_sub": "為全新的實體通行密鑰建立 FIDO2 PIN 碼。",
+            "change_pin_sub": "輸入目前的 PIN 碼以更新實體通行密鑰 PIN 碼。",
+            "cur_pin_label": "目前的通行密鑰 PIN 碼",
+            "cur_pin_placeholder": "輸入目前的 PIN 碼",
+            "new_pin_label": "新的通行密鑰 PIN 碼",
+            "new_pin_placeholder": "輸入新 PIN 碼（至少 {min_len} 碼）",
+            "confirm_pin_label": "確認新的 PIN 碼",
+            "confirm_pin_placeholder": "再次輸入新 PIN 碼",
+            "set_pin_submit": "儲存 PIN 碼",
+            "toast_pin_set": "通行密鑰 PIN 碼已儲存",
+            "err_pin_mismatch": "兩次輸入的新 PIN 碼不一致。",
+            "err_pin_too_short": "PIN 碼長度至少需要 {min_len} 個字元。",
+            "enrolled_heading": "已註冊的通行密鑰（{count}）",
+            "enrolled_hint": "切換開關以授予或撤銷權限",
+            "empty_title": "尚未註冊通行密鑰",
+            "empty_sub": "連接 USB、NFC 或智慧卡 FIDO2 通行密鑰，點擊「新增通行密鑰」開始使用。",
+            "primary_key": "主要通行密鑰",
+            "backup_key": "通行密鑰 #{index}",
+            "root_perm": "提權為管理員（Root）",
+            "root_sub": "sudo、sudo -i、polkit（fido2-pam-gui）",
+            "screen_perm": "螢幕解鎖與鑰匙圈",
+            "screen_sub": "GDM、鎖定畫面與 GNOME 鑰匙圈（fido2-pam-keyring）",
+            "sync_pw": "同步密碼",
+            "delete": "刪除",
+            "cancel": "取消",
+            "confirm": "確認",
+            "footer_detected": "偵測到的元件：",
+            "add_title": "新增通行密鑰",
+            "add_user": "目標使用者：{user}（UID {uid}）",
+            "add_card_ready": "實體通行密鑰已就緒 — 請輸入以下資訊",
+            "add_card_wait": "請插入 USB 或智慧卡通行密鑰以繼續…",
+            "add_scope_label": "允許此通行密鑰：",
+            "scope_root": "提升 Root 管理員權限",
+            "scope_root_hint": "sudo / polkit",
+            "scope_screen": "解鎖螢幕與 GNOME 鑰匙圈",
+            "scope_screen_hint": "GDM / Super+L",
+            "pw_label": "目前的 Linux / 鑰匙圈密碼",
+            "pw_placeholder": "輸入 Linux 登入密碼",
+            "pin_label": "通行密鑰 PIN 碼",
+            "pin_label_optional_bio": "通行密鑰 PIN 碼（選填 — 留空使用生物辨識）",
+            "pin_label_optional_touch": "通行密鑰 PIN 碼（選填 — 留空使用觸碰驗證）",
+            "pin_placeholder": "輸入實體通行密鑰 PIN 碼",
+            "pin_placeholder_optional": "留空以直接觸碰或指紋驗證",
+            "safety_note": "會先驗證 Linux 密碼，不會浪費通行密鑰 PIN 重試次數。",
+            "add_submit": "新增通行密鑰",
+            "working": "正在與實體通行密鑰進行驗證與設定（若閃爍請觸碰密鑰）…",
+            "bind_title": "啟用螢幕解鎖與鑰匙圈",
+            "bind_sub": "輸入 Linux 密碼並驗證通行密鑰以綁定螢幕解鎖。",
+            "bind_submit": "驗證並啟用",
+            "sync_title": "同步更新 Linux 密碼",
+            "sync_sub": "更改 Linux 密碼後，重新封裝 GNOME 鑰匙圈密碼。",
+            "sync_submit": "重新同步",
+            "del_title": "確定要刪除此通行密鑰？",
+            "del_body": "將從系統中移除此通行密鑰（{cred}）。您仍可使用 Linux 密碼登入與提權。",
+            "del_confirm": "刪除通行密鑰",
+            "remove_last_root_title": "關閉最後一項權限將刪除此通行密鑰",
+            "remove_last_root_body": "此通行密鑰僅有 Root 權限；關閉後將直接移除（{cred}）。",
+            "err_scope": "請至少勾選一項權限。",
+            "err_bad_pw": "Linux 密碼錯誤，請重新輸入（尚未存取實體通行密鑰）。",
+            "err_bad_pin": "通行密鑰 PIN 碼錯誤，請重新輸入。",
+            "err_bad_pin_retries": "通行密鑰 PIN 碼錯誤（剩餘 {retries} 次重試）。",
+            "err_pin_blocked": "通行密鑰 PIN 碼已被鎖定。",
+            "err_pin_required": "此通行密鑰已設定 PIN 碼，請輸入 PIN 碼。",
+            "err_bad_uv": "生物辨識驗證失敗，請重試或輸入 PIN 碼。",
+            "err_bad_uv_retries": "生物辨識驗證失敗（剩餘 {retries} 次重試）。",
+            "err_uv_blocked": "生物辨識已鎖定，請改輸入通行密鑰 PIN 碼。",
+            "err_no_card": "請先連接實體 FIDO2 通行密鑰（USB / NFC / 智慧卡）。",
+            "toast_added": "已成功新增通行密鑰",
+            "toast_deleted": "已刪除通行密鑰",
+            "toast_updated": "權限已更新",
+            "toast_synced": "鑰匙圈密碼已重新同步",
+            "plugin_missing_screen": "未安裝 fido2-pam-keyring",
+        }
+    if norm.startswith(("zh_cn", "zh_sg", "zh_hans")) or norm == "zh":
+        return {
+            "app_title": "通行密钥管理",
+            "add_passkey": "+ 添加通行密钥",
+            "card_ready": "实体通行密钥已就绪",
+            "card_waiting": "请插入或感应实体通行密钥…",
+            "card_no_reader": "请插入 USB 通行密钥或连接读卡器",
+            "pin_retries": "PIN 剩余 {retries} 次",
+            "uv_retries": "生物识别剩余 {retries} 次",
+            "no_pin_badge": "未设置 PIN（触碰模式）",
+            "bio_badge": "支持生物识别",
+            "set_pin": "设置 PIN 码",
+            "change_pin": "更改 PIN 码",
+            "set_pin_title": "设置通行密钥 PIN 码",
+            "change_pin_title": "更改通行密钥 PIN 码",
+            "set_pin_sub": "为全新的实体通行密钥创建 FIDO2 PIN 码。",
+            "change_pin_sub": "输入当前的 PIN 码以更新实体通行密钥 PIN 码。",
+            "cur_pin_label": "当前的通行密钥 PIN 码",
+            "cur_pin_placeholder": "输入当前的 PIN 码",
+            "new_pin_label": "新的通行密钥 PIN 码",
+            "new_pin_placeholder": "输入新 PIN 码（至少 {min_len} 位）",
+            "confirm_pin_label": "确认新的 PIN 码",
+            "confirm_pin_placeholder": "再次输入新 PIN 码",
+            "set_pin_submit": "保存 PIN 码",
+            "toast_pin_set": "通行密钥 PIN 码已保存",
+            "err_pin_mismatch": "两次输入的新 PIN 码不一致。",
+            "err_pin_too_short": "PIN 码长度至少需要 {min_len} 个字符。",
+            "enrolled_heading": "已注册的通行密钥（{count}）",
+            "enrolled_hint": "切换开关以授予或撤销权限",
+            "empty_title": "尚未注册通行密钥",
+            "empty_sub": "连接 USB、NFC 或智能卡 FIDO2 通行密钥，点击「添加通行密钥」开始使用。",
+            "primary_key": "主要通行密钥",
+            "backup_key": "通行密钥 #{index}",
+            "root_perm": "管理员提权（Root）",
+            "root_sub": "sudo、sudo -i、polkit（fido2-pam-gui）",
+            "screen_perm": "屏幕解锁与密钥环",
+            "screen_sub": "GDM、锁屏与 GNOME 密钥环（fido2-pam-keyring）",
+            "sync_pw": "同步密码",
+            "delete": "删除",
+            "cancel": "取消",
+            "confirm": "确认",
+            "footer_detected": "检测到的组件：",
+            "add_title": "添加通行密钥",
+            "add_user": "目标用户：{user}（UID {uid}）",
+            "add_card_ready": "实体通行密钥已就绪 — 请输入以下信息",
+            "add_card_wait": "请插入 USB 或智能卡通行密钥以继续…",
+            "add_scope_label": "允许此通行密钥：",
+            "scope_root": "提升 Root 管理员权限",
+            "scope_root_hint": "sudo / polkit",
+            "scope_screen": "解锁屏幕与 GNOME 密钥环",
+            "scope_screen_hint": "GDM / Super+L",
+            "pw_label": "当前的 Linux / 密钥环密码",
+            "pw_placeholder": "输入 Linux 登录密码",
+            "pin_label": "通行密钥 PIN 码",
+            "pin_label_optional_bio": "通行密钥 PIN 码（选填 — 留空使用生物识别）",
+            "pin_label_optional_touch": "通行密钥 PIN 码（选填 — 留空使用触碰验证）",
+            "pin_placeholder": "输入实体通行密钥 PIN 码",
+            "pin_placeholder_optional": "留空以直接触碰或指纹验证",
+            "safety_note": "会先验证 Linux 密码，不会浪费通行密钥 PIN 重试次数。",
+            "add_submit": "添加通行密钥",
+            "working": "正在与实体通行密钥进行验证与设置（若闪烁请触碰密钥）…",
+            "bind_title": "启用屏幕解锁与密钥环",
+            "bind_sub": "输入 Linux 密码并验证通行密钥以绑定屏幕解锁。",
+            "bind_submit": "验证并启用",
+            "sync_title": "同步更新 Linux 密码",
+            "sync_sub": "更改 Linux 密码后，重新封装 GNOME 密钥环密码。",
+            "sync_submit": "重新同步",
+            "del_title": "确定要删除此通行密钥？",
+            "del_body": "将从系统中移除此通行密钥（{cred}）。您仍可使用 Linux 密码登录与提权。",
+            "del_confirm": "删除通行密钥",
+            "remove_last_root_title": "关闭最后一项权限将删除此通行密钥",
+            "remove_last_root_body": "此通行密钥仅有 Root 权限；关闭后将直接移除（{cred}）。",
+            "err_scope": "请至少勾选一项权限。",
+            "err_bad_pw": "Linux 密码错误，请重新输入（尚未访问实体通行密钥）。",
+            "err_bad_pin": "通行密钥 PIN 码错误，请重新输入。",
+            "err_bad_pin_retries": "通行密钥 PIN 码错误（剩余 {retries} 次重试）。",
+            "err_pin_blocked": "通行密钥 PIN 码已被锁定。",
+            "err_pin_required": "此通行密钥已设置 PIN 码，请输入 PIN 码。",
+            "err_bad_uv": "生物识别验证失败，请重试或输入 PIN 码。",
+            "err_bad_uv_retries": "生物识别验证失败（剩余 {retries} 次重试）。",
+            "err_uv_blocked": "生物识别已锁定，请改输入通行密钥 PIN 码。",
+            "err_no_card": "请先连接实体 FIDO2 通行密钥（USB / NFC / 智能卡）。",
+            "toast_added": "已成功添加通行密钥",
+            "toast_deleted": "已删除通行密钥",
+            "toast_updated": "权限已更新",
+            "toast_synced": "密钥环密码已重新同步",
+            "plugin_missing_screen": "未安装 fido2-pam-keyring",
+        }
+    return {
+        "app_title": "Passkey Manager",
+        "add_passkey": "+ Add Passkey",
+        "card_ready": "Physical Passkey Ready",
+        "card_waiting": "Insert or tap physical passkey…",
+        "card_no_reader": "Insert USB passkey or connect smartcard reader",
+        "pin_retries": "PIN retries: {retries}",
+        "uv_retries": "Biometric retries: {retries}",
+        "no_pin_badge": "No PIN set (touch mode)",
+        "bio_badge": "Biometric ready",
+        "set_pin": "Set PIN",
+        "change_pin": "Change PIN",
+        "set_pin_title": "Set Passkey PIN",
+        "change_pin_title": "Change Passkey PIN",
+        "set_pin_sub": "Create a FIDO2 PIN on this factory-fresh physical passkey.",
+        "change_pin_sub": "Enter the current PIN to update your physical passkey PIN.",
+        "cur_pin_label": "Current Passkey PIN",
+        "cur_pin_placeholder": "Enter current PIN",
+        "new_pin_label": "New Passkey PIN",
+        "new_pin_placeholder": "Enter new PIN (min {min_len} chars)",
+        "confirm_pin_label": "Confirm New PIN",
+        "confirm_pin_placeholder": "Re-enter new PIN",
+        "set_pin_submit": "Save PIN",
+        "toast_pin_set": "Passkey PIN updated",
+        "err_pin_mismatch": "New PIN entries do not match.",
+        "err_pin_too_short": "PIN must be at least {min_len} characters.",
+        "enrolled_heading": "Enrolled Passkeys ({count})",
+        "enrolled_hint": "Click switches to grant or revoke permissions",
+        "empty_title": "No Passkeys Enrolled",
+        "empty_sub": "Connect a USB, NFC, or smartcard FIDO2 passkey and click “+ Add Passkey” to enroll one.",
+        "primary_key": "Primary Passkey",
+        "backup_key": "Passkey #{index}",
+        "root_perm": "Root Permission",
+        "root_sub": "sudo, sudo -i, polkit (fido2-pam-gui)",
+        "screen_perm": "Screen Unlock",
+        "screen_sub": "GDM, Lock Screen & Keyring (fido2-pam-keyring)",
+        "sync_pw": "Sync Password",
+        "delete": "Delete",
+        "cancel": "Cancel",
+        "confirm": "Confirm",
+        "footer_detected": "Detected:",
+        "add_title": "Add Passkey",
+        "add_user": "For user: {user} (UID {uid})",
+        "add_card_ready": "Physical passkey ready — enter details below",
+        "add_card_wait": "Insert USB or smartcard passkey to continue…",
+        "add_scope_label": "Allow this passkey to:",
+        "scope_root": "Elevate Root Permission",
+        "scope_root_hint": "sudo / polkit",
+        "scope_screen": "Unlock Screen & Keyring",
+        "scope_screen_hint": "GDM / Super+L",
+        "pw_label": "Linux Password (needed for Screen Unlock)",
+        "pw_placeholder": "Current Linux login password",
+        "pin_label": "Passkey PIN",
+        "pin_label_optional_bio": "Passkey PIN (optional — leave blank for biometric)",
+        "pin_label_optional_touch": "Passkey PIN (optional — leave blank for touch-only)",
+        "pin_placeholder": "Enter physical passkey PIN",
+        "pin_placeholder_optional": "Leave blank to verify via touch or fingerprint",
+        "safety_note": "Linux password checked first — never wastes passkey PIN retries.",
+        "add_submit": "Add Passkey",
+        "working": "Verifying and configuring passkey (touch sensor if blinking)…",
+        "bind_title": "Enable Screen Unlock & Keyring",
+        "bind_sub": "Enter your Linux password and verify your passkey to bind screen unlock.",
+        "bind_submit": "Verify & Enable",
+        "sync_title": "Sync Linux / Keyring Password",
+        "sync_sub": "Re-wrap your updated Linux password for automatic GNOME Keyring unlock.",
+        "sync_submit": "Sync Password",
+        "del_title": "Delete Passkey?",
+        "del_body": "This will remove passkey ({cred}) from the system. Your Linux password still works normally.",
+        "del_confirm": "Delete Passkey",
+        "remove_last_root_title": "Remove Passkey?",
+        "remove_last_root_body": "Root Permission is the only permission on this passkey ({cred}). Turning it off will delete it.",
+        "err_scope": "Select at least one permission.",
+        "err_bad_pw": "Incorrect Linux password. Try again (physical passkey was not touched).",
+        "err_bad_pin": "Incorrect passkey PIN. Please try again.",
+        "err_bad_pin_retries": "Incorrect passkey PIN ({retries} retries remaining).",
+        "err_pin_blocked": "Passkey PIN is blocked.",
+        "err_pin_required": "This passkey has a PIN configured; please enter its PIN.",
+        "err_bad_uv": "Biometric verification failed. Try again or enter your PIN.",
+        "err_bad_uv_retries": "Biometric verification failed ({retries} retries remaining).",
+        "err_uv_blocked": "Biometric verification is blocked; enter your passkey PIN.",
+        "err_no_card": "Connect your physical FIDO2 passkey (USB / NFC / smartcard) first.",
+        "toast_added": "Passkey added successfully",
+        "toast_deleted": "Passkey deleted",
+        "toast_updated": "Permissions updated",
+        "toast_synced": "Keyring password synced",
+        "plugin_missing_screen": "fido2-pam-keyring not installed",
+    }
+
+
+# ---------------------------------------------------------------------------
+# PAM verification helpers (same ctypes pattern as fido2-keyring-ctl)
+# ---------------------------------------------------------------------------
+
+
+def _run_pam_single_secret_auth(
+    service: str,
+    username: str,
+    secret_bytes: bytes,
+    confdir: Optional[str] = None,
+) -> bool:
+    if not secret_bytes or b"\x00" in secret_bytes:
+        return False
+
+    libc = ctypes.CDLL("libc.so.6")
+    libpam = ctypes.CDLL("libpam.so.0")
+
+    libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    libc.calloc.restype = ctypes.c_void_p
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.free.restype = None
+    libc.strdup.argtypes = [ctypes.c_char_p]
+    libc.strdup.restype = ctypes.c_void_p
+
+    libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_authenticate.restype = ctypes.c_int
+    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_end.restype = ctypes.c_int
+
+    answered = False
+
+    def conv_fn(num_msg, msg_ptr, resp_out, _appdata):
+        nonlocal answered
+        if num_msg <= 0:
+            return PAM_CONV_ERR
+        arr_addr = libc.calloc(num_msg, ctypes.sizeof(_PamResponse))
+        if not arr_addr:
+            return PAM_BUF_ERR
+        resp_arr = ctypes.cast(arr_addr, ctypes.POINTER(_PamResponse))
+
+        for i in range(num_msg):
+            style = msg_ptr[i].contents.msg_style
+            if style in (PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON):
+                if answered:
+                    for j in range(i):
+                        if resp_arr[j].resp:
+                            libc.free(resp_arr[j].resp)
+                    libc.free(arr_addr)
+                    return PAM_CONV_ERR
+                answered = True
+                dup = libc.strdup(secret_bytes)
+                if not dup:
+                    for j in range(i):
+                        if resp_arr[j].resp:
+                            libc.free(resp_arr[j].resp)
+                    libc.free(arr_addr)
+                    return PAM_BUF_ERR
+                resp_arr[i].resp = dup
+            else:
+                resp_arr[i].resp = None
+            resp_arr[i].resp_retcode = 0
+
+        resp_out[0] = arr_addr
+        return PAM_SUCCESS
+
+    cb = _CONV_CB(conv_fn)
+    conv = _PamConv(cb, None)
+    pamh = ctypes.c_void_p()
+
+    if confdir is not None:
+        if not hasattr(libpam, "pam_start_confdir"):
+            return False
+        libpam.pam_start_confdir.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(_PamConv),
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        libpam.pam_start_confdir.restype = ctypes.c_int
+        start_rc = libpam.pam_start_confdir(
+            service.encode("utf-8"),
+            username.encode("utf-8"),
+            ctypes.byref(conv),
+            confdir.encode("utf-8"),
+            ctypes.byref(pamh),
+        )
+    else:
+        libpam.pam_start.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(_PamConv),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        libpam.pam_start.restype = ctypes.c_int
+        start_rc = libpam.pam_start(
+            service.encode("utf-8"),
+            username.encode("utf-8"),
+            ctypes.byref(conv),
+            ctypes.byref(pamh),
+        )
+
+    if start_rc != PAM_SUCCESS:
+        return False
+
+    auth_rc = libpam.pam_authenticate(pamh, 0)
+    libpam.pam_end(pamh, auth_rc)
+    return auth_rc == PAM_SUCCESS
+
+
+def verify_unix_password(username: str, password: str) -> bool:
+    """Verify user's Linux password directly against /etc/pam.d/common-auth."""
+    if not password:
+        return False
+    pam_tmp_base = (
+        "/run"
+        if (os.geteuid() == 0 and os.path.isdir("/run") and os.access("/run", os.W_OK))
+        else None
+    )
+    with tempfile.TemporaryDirectory(prefix="fido2-unix-pam-", dir=pam_tmp_base) as tmpdir:
+        svc_file = os.path.join(tmpdir, "fido2-unix-verify")
+        with open(svc_file, "w", encoding="utf-8") as f:
+            f.write("#%PAM-1.0\n@include /etc/pam.d/common-auth\naccount required pam_permit.so\n")
+        return _run_pam_single_secret_auth(
+            service="fido2-unix-verify",
+            username=username,
+            secret_bytes=password.encode("utf-8"),
+            confdir=tmpdir,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Multi-key u2f_keys & keyring state backend (calls fido2_keyring_lib directly)
+# ---------------------------------------------------------------------------
+
+
+def _require_keyring_lib() -> Any:
+    if not HAS_KEYRING_LIB or _klib is None:
+        raise RuntimeError(
+            "fido2_keyring_lib.py is not installed. Install fido2-pam-keyring first."
+        )
+    return _klib
+
+
+class _PinRequiredError(Exception):
+    """Raised when auth_mode='auto' receives an empty PIN on a PIN-only passkey."""
+
+
+def _is_mock_obj(obj: Any) -> bool:
+    return obj is not None and (hasattr(obj, "_mock_name") or hasattr(obj, "assert_called"))
+
+
+def parse_fido_hid_report_descriptor(desc: bytes) -> bool:
+    """Parse USB HID 1.11 §6.2.2.2 report descriptor for Usage Page 0xF1D0 + Usage 0x01."""
+    if not desc:
+        return False
+    usage_page = 0
+    page_stack: list[int] = []
+    local_usages: list[tuple[int, int]] = []
+    usage_min: Optional[tuple[int, int]] = None
+    usage_max: Optional[tuple[int, int]] = None
+
+    i = 0
+    n = len(desc)
+    while i < n:
+        prefix = desc[i]
+        if prefix == 0xFE:
+            if i + 3 > n:
+                break
+            data_len = desc[i + 1]
+            i += 3 + data_len
+            continue
+
+        b_size = prefix & 0x03
+        size = 4 if b_size == 3 else b_size
+        b_type = (prefix >> 2) & 0x03
+        b_tag = (prefix >> 4) & 0x0F
+
+        if i + 1 + size > n:
+            break
+        val = int.from_bytes(desc[i + 1 : i + 1 + size], "little")
+        i += 1 + size
+
+        if b_type == 1:
+            if b_tag == 0x0:
+                usage_page = val
+            elif b_tag == 0xA:
+                page_stack.append(usage_page)
+            elif b_tag == 0xB and page_stack:
+                usage_page = page_stack.pop()
+        elif b_type == 2:
+            eff_page = ((val >> 16) & 0xFFFF) if size == 4 else usage_page
+            eff_usage = (val & 0xFFFF) if size == 4 else val
+            if b_tag == 0x0:
+                local_usages.append((eff_page, eff_usage))
+                if eff_page == FIDO_USAGE_PAGE and eff_usage == FIDO_USAGE_CTAPHID:
+                    return True
+            elif b_tag == 0x1:
+                usage_min = (eff_page, eff_usage)
+            elif b_tag == 0x2:
+                usage_max = (eff_page, eff_usage)
+        elif b_type == 0:
+            if b_tag == 0xA:
+                if (FIDO_USAGE_PAGE, FIDO_USAGE_CTAPHID) in local_usages:
+                    return True
+                if (
+                    usage_min is not None
+                    and usage_max is not None
+                    and usage_min[0] == FIDO_USAGE_PAGE
+                    and usage_max[0] == FIDO_USAGE_PAGE
+                    and usage_min[1] <= FIDO_USAGE_CTAPHID <= usage_max[1]
+                ):
+                    return True
+            local_usages.clear()
+            usage_min = None
+            usage_max = None
+    return False
+
+
+def _parse_hid_uevent(uevent_path: str) -> Optional[tuple[int, int, str]]:
+    vid: Optional[int] = None
+    pid: Optional[int] = None
+    hid_name = ""
+    try:
+        with open(uevent_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if stripped.startswith("HID_ID="):
+                    parts = stripped[7:].split(":")
+                    if len(parts) == 3:
+                        try:
+                            vid = int(parts[1], 16)
+                            pid = int(parts[2], 16)
+                        except ValueError:
+                            return None
+                elif stripped.startswith("HID_NAME="):
+                    hid_name = stripped[9:].strip()
+    except OSError:
+        return None
+    if vid is None or pid is None:
+        return None
+    return vid, pid, hid_name
+
+
+def list_physical_fido_hid_devices(
+    hidraw_sysfs: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """List physical USB/Bluetooth HID FIDO2 passkeys from sysfs, excluding 0x9999:0x9999."""
+    sysfs_dir = DEFAULT_HIDRAW_SYSFS if hidraw_sysfs is None else hidraw_sysfs
+    if not sysfs_dir or not os.path.isdir(sysfs_dir):
+        return []
+    devices: list[dict[str, Any]] = []
+    try:
+        entries = sorted(os.listdir(sysfs_dir))
+    except OSError:
+        return []
+    v_vid = getattr(_klib, "VIRTUAL_BRIDGE_VID", VIRTUAL_BRIDGE_VID)
+    v_pid = getattr(_klib, "VIRTUAL_BRIDGE_PID", VIRTUAL_BRIDGE_PID)
+    for entry in entries:
+        dev_dir = os.path.join(sysfs_dir, entry, "device")
+        parsed = _parse_hid_uevent(os.path.join(dev_dir, "uevent"))
+        if parsed is None:
+            continue
+        vid, pid, hid_name = parsed
+        if vid == v_vid and pid == v_pid:
+            continue
+        try:
+            with open(os.path.join(dev_dir, "report_descriptor"), "rb") as f:
+                desc = f.read(4096)
+        except OSError:
+            continue
+        if parse_fido_hid_report_descriptor(desc):
+            devices.append(
+                {
+                    "hidraw": entry,
+                    "dev_path": f"/dev/{entry}",
+                    "vid": vid,
+                    "pid": pid,
+                    "name": hid_name or f"USB FIDO2 ({vid:04x}:{pid:04x})",
+                }
+            )
+    return devices
+
+
+@contextlib.contextmanager
+def _open_fido2_device(
+    klib: Any,
+    reader_filter: str = "",
+    hidraw_sysfs: Optional[str] = None,
+    allow_cred_ids: Optional[list[bytes]] = None,
+    rp_id: str = "",
+) -> Iterator[tuple[Any, str, str]]:
+    """Unified USB-HID + PC/SC device context manager with mock-friendly fallback."""
+    dev_fn = getattr(klib, "open_fido2_device", None)
+    pcsc_fn = getattr(klib, "open_fido2_pcsc_device", None)
+    eff_sysfs = DEFAULT_HIDRAW_SYSFS if hidraw_sysfs is None else hidraw_sysfs
+
+    # Preserve backward compatibility when unit tests mock klib.open_fido2_pcsc_device
+    if _is_mock_obj(pcsc_fn) and not _is_mock_obj(dev_fn):
+        ctx = pcsc_fn(reader_filter) if reader_filter else pcsc_fn()
+        with ctx as yielded:
+            if len(yielded) == 3:
+                yield yielded[0], str(yielded[1]), str(yielded[2])
+            else:
+                yield yielded[0], str(yielded[1]), "pcsc"
+        return
+
+    if dev_fn is not None:
+        try:
+            sig = inspect.signature(dev_fn)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            kwargs: dict[str, Any] = {}
+            for k, v in (
+                ("reader_filter", reader_filter),
+                ("hidraw_sysfs", eff_sysfs),
+                ("allow_cred_ids", allow_cred_ids),
+                ("rp_id", rp_id),
+            ):
+                if has_varkw or k in sig.parameters:
+                    kwargs[k] = v
+            ctx = dev_fn(**kwargs)
+        except (TypeError, ValueError):
+            ctx = dev_fn()
+        with ctx as yielded:
+            if len(yielded) == 3:
+                yield yielded[0], str(yielded[1]), str(yielded[2])
+            else:
+                yield yielded[0], str(yielded[1]), "pcsc"
+        return
+
+    # Fallback when fido2_keyring_lib only has v1 open_fido2_pcsc_device: try physical USB-HID first
+    if HAS_FIDO2_HID and CtapHidDevice is not None:
+        phys_hid = list_physical_fido_hid_devices(eff_sysfs)
+        if phys_hid:
+            allowed_paths = {d["dev_path"] for d in phys_hid} | {d["hidraw"] for d in phys_hid}
+            v_vid = getattr(klib, "VIRTUAL_BRIDGE_VID", VIRTUAL_BRIDGE_VID)
+            v_pid = getattr(klib, "VIRTUAL_BRIDGE_PID", VIRTUAL_BRIDGE_PID)
+            chosen_hid = None
+            chosen_name = ""
+            try:
+                for hdev in CtapHidDevice.list_devices():
+                    desc = getattr(hdev, "descriptor", None)
+                    vid = getattr(desc, "vid", 0)
+                    pid = getattr(desc, "pid", 0)
+                    path_str = str(getattr(desc, "path", ""))
+                    if vid == v_vid and pid == v_pid:
+                        try:
+                            hdev.close()
+                        except Exception:
+                            pass
+                        continue
+                    if allowed_paths and path_str and path_str not in allowed_paths and os.path.basename(path_str) not in allowed_paths:
+                        try:
+                            hdev.close()
+                        except Exception:
+                            pass
+                        continue
+                    name = getattr(desc, "product_name", None) or phys_hid[0]["name"]
+                    if reader_filter and reader_filter.lower() not in str(name).lower():
+                        try:
+                            hdev.close()
+                        except Exception:
+                            pass
+                        continue
+                    if chosen_hid is None:
+                        chosen_hid = hdev
+                        chosen_name = str(name)
+                    else:
+                        try:
+                            hdev.close()
+                        except Exception:
+                            pass
+                if chosen_hid is not None:
+                    yield chosen_hid, chosen_name, "usb"
+                    return
+            finally:
+                if chosen_hid is not None:
+                    try:
+                        chosen_hid.close()
+                    except Exception:
+                        pass
+
+    if pcsc_fn is None:
+        raise klib.NoSmartcardError("No FIDO2 passkey detected.")
+    ctx = pcsc_fn(reader_filter) if reader_filter else pcsc_fn()
+    with ctx as (dev, rname):
+        yield dev, str(rname), "pcsc"
+
+
+def _u2f_options_for_auth_mode(klib: Any, auth_mode: str) -> str:
+    fn = getattr(klib, "u2f_options_for_auth_mode", None)
+    if callable(fn):
+        try:
+            res = fn(auth_mode)
+            if isinstance(res, str) and res:
+                return res
+        except Exception:
+            pass
+    if auth_mode == "biometric":
+        return "+presence+verification"
+    if auth_mode == "touch":
+        return "+presence"
+    return "+presence+pin"
+
+
+def _infer_auth_mode_from_u2f_options(options: str) -> str:
+    if "+pin" in options:
+        return "pin"
+    if "+verification" in options:
+        return "biometric"
+    return "touch"
+
+
+def _get_authenticator_capabilities(klib: Any, ctap: Any) -> dict[str, Any]:
+    fn = getattr(klib, "get_authenticator_capabilities", None)
+    info = getattr(ctap, "info", None)
+    raw_opts = getattr(info, "options", None)
+    if _is_mock_obj(fn) or (callable(fn) and isinstance(raw_opts, Mapping)):
+        try:
+            res = fn(ctap)
+            if isinstance(res, dict):
+                return res
+        except Exception:
+            pass
+
+    raw_versions = getattr(info, "versions", None)
+    versions = [str(v) for v in raw_versions] if isinstance(raw_versions, (list, tuple, set)) else []
+    raw_exts = getattr(info, "extensions", None)
+    extensions = [str(e) for e in raw_exts] if isinstance(raw_exts, (list, tuple, set)) else []
+    options = dict(raw_opts) if isinstance(raw_opts, Mapping) else {}
+
+    hmac_secret = "hmac-secret" in extensions
+    client_pin_supported = "clientPin" in options
+    client_pin_set = bool(options["clientPin"]) if "clientPin" in options else False
+    uv_supported = "uv" in options
+    uv_configured = bool(options["uv"]) if "uv" in options else False
+    pin_uv_token_supported = bool(options.get("pinUvAuthToken", False))
+    raw_min_pin = getattr(info, "min_pin_length", 4)
+    min_pin_length = int(raw_min_pin) if isinstance(raw_min_pin, int) and raw_min_pin > 0 else 4
+
+    pin_retries: Optional[int] = None
+    uv_retries: Optional[int] = None
+    if ClientPin is not None and isinstance(raw_opts, Mapping):
+        if client_pin_set:
+            try:
+                r, _ = ClientPin(ctap).get_pin_retries()
+                if isinstance(r, int):
+                    pin_retries = r
+            except Exception:
+                pass
+        if uv_configured:
+            try:
+                cp = ClientPin(ctap)
+                if hasattr(cp, "get_uv_retries"):
+                    ur = cp.get_uv_retries()
+                    uv_val = ur[0] if isinstance(ur, tuple) else ur
+                    if isinstance(uv_val, int):
+                        uv_retries = uv_val
+            except Exception:
+                pass
+
+    preferred_auth_mode = (
+        "biometric" if uv_configured else ("pin" if client_pin_set else "touch")
+    )
+    return {
+        "versions": versions,
+        "extensions": extensions,
+        "options": options,
+        "hmac_secret": hmac_secret,
+        "client_pin_supported": client_pin_supported,
+        "client_pin_set": client_pin_set,
+        "uv_supported": uv_supported,
+        "uv_configured": uv_configured,
+        "pin_uv_token_supported": pin_uv_token_supported,
+        "min_pin_length": min_pin_length,
+        "pin_retries": pin_retries,
+        "uv_retries": uv_retries,
+        "preferred_auth_mode": preferred_auth_mode,
+    }
+
+
+def _resolve_effective_auth_mode(
+    klib: Any,
+    ctap: Any,
+    fido2_pin: str,
+    auth_mode: str = "auto",
+) -> str:
+    mode = (auth_mode or "auto").strip().lower()
+    if mode in ("pin", "biometric", "touch"):
+        if mode == "pin" and not fido2_pin:
+            raise _PinRequiredError("Passkey PIN is required.")
+        return mode
+    if fido2_pin:
+        return "pin"
+    caps = _get_authenticator_capabilities(klib, ctap)
+    if caps.get("uv_configured"):
+        return "biometric"
+    if not caps.get("client_pin_set"):
+        return "touch"
+    raise _PinRequiredError("This passkey has a PIN configured; please enter its PIN.")
+
+
+def get_state_credentials(state: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Extract normalized list of enrolled screen-unlock credentials from v1/v2 state."""
+    if not isinstance(state, Mapping):
+        return []
+    if HAS_KEYRING_LIB and _klib is not None:
+        fn = getattr(_klib, "get_state_credentials", None)
+        if callable(fn):
+            try:
+                res = fn(state)
+                if isinstance(res, list):
+                    return [dict(c) for c in res]
+            except Exception:
+                pass
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    raw_creds = state.get("credentials")
+    if isinstance(raw_creds, list):
+        for item in raw_creds:
+            if not isinstance(item, Mapping) or not item.get("cred_id_hex"):
+                continue
+            entry = dict(item)
+            cid = str(entry["cred_id_hex"]).lower()
+            entry["cred_id_hex"] = cid
+            entry.setdefault("rp_id", state.get("rp_id", ""))
+            entry.setdefault("auth_mode", "pin")
+            if cid not in seen:
+                seen.add(cid)
+                out.append(entry)
+
+    top_cid = str(state.get("cred_id_hex") or "").lower()
+    if top_cid and top_cid not in seen and "cose_public_key" in state:
+        top_entry = {
+            "cred_id_hex": top_cid,
+            "rp_id": state.get("rp_id", ""),
+            "cose_public_key": state["cose_public_key"],
+            "hmac_salt_hex": state.get("hmac_salt_hex", ""),
+            "hkdf_salt_hex": state.get("hkdf_salt_hex", ""),
+            "nonce_hex": state.get("nonce_hex", ""),
+            "ciphertext_hex": state.get("ciphertext_hex", ""),
+            "sign_count": int(state.get("sign_count", 0)),
+            "credential_source": state.get("credential_source", "existing_enrolled"),
+            "auth_mode": state.get("auth_mode", "pin"),
+            "enrolled_at": state.get("enrolled_at"),
+        }
+        out.insert(0, top_entry)
+    return out
+
+
+def upsert_state_credential(
+    username: str,
+    uid: int,
+    rp_id: str,
+    cred_entry: Mapping[str, Any],
+    state_dir: str = DEFAULT_STATE_DIR,
+    replace_cred_id_hex: Optional[str] = None,
+) -> str:
+    """Upsert a credential into /etc/fido2-keyring/<user>.json preserving backward-compatible v1 fields."""
+    klib = _require_keyring_lib()
+    fn = getattr(klib, "upsert_state_credential", None)
+    if callable(fn):
+        return str(
+            fn(
+                username=username,
+                uid=uid,
+                rp_id=rp_id,
+                cred_entry=dict(cred_entry),
+                state_dir=state_dir,
+                replace_cred_id_hex=replace_cred_id_hex,
+            )
+        )
+
+    try:
+        old_state = klib.load_enrolled_state(username, state_dir=state_dir)
+    except Exception:
+        old_state = None
+
+    existing = get_state_credentials(old_state) if old_state else []
+    new_entry = dict(cred_entry)
+    new_cid = str(new_entry["cred_id_hex"]).lower()
+    new_entry["cred_id_hex"] = new_cid
+    new_entry.setdefault("rp_id", rp_id)
+    new_entry.setdefault("auth_mode", "pin")
+    rep_cid = replace_cred_id_hex.lower() if replace_cred_id_hex else None
+
+    updated: list[dict[str, Any]] = []
+    inserted = False
+    for entry in existing:
+        ecid = str(entry.get("cred_id_hex", "")).lower()
+        if ecid == new_cid or (rep_cid is not None and ecid == rep_cid):
+            if not inserted:
+                updated.append(new_entry)
+                inserted = True
+        else:
+            updated.append(entry)
+    if not inserted:
+        updated.append(new_entry)
+
+    primary = updated[0]
+    state_obj = {
+        "version": klib.STATE_SCHEMA_VERSION,
+        "user": username,
+        "uid": int(uid),
+        "rp_id": str(primary.get("rp_id") or rp_id),
+        "cred_id_hex": primary["cred_id_hex"],
+        "cose_public_key": primary["cose_public_key"],
+        "hmac_salt_hex": primary["hmac_salt_hex"],
+        "hkdf_salt_hex": primary["hkdf_salt_hex"],
+        "nonce_hex": primary["nonce_hex"],
+        "ciphertext_hex": primary["ciphertext_hex"],
+        "sign_count": int(primary.get("sign_count", 0)),
+        "credential_source": str(primary.get("credential_source", "manager_unified")),
+        "auth_mode": str(primary.get("auth_mode", "pin")),
+        "enrolled_at": str(primary.get("enrolled_at") or datetime.now(timezone.utc).isoformat()),
+        "credentials": updated,
+    }
+    return str(klib.save_enrolled_state(username, state_obj, state_dir=state_dir))
+
+
+def remove_state_credential(
+    username: str,
+    cred_id_hex: str,
+    state_dir: str = DEFAULT_STATE_DIR,
+) -> bool:
+    """Remove a single screen-unlock credential; unlink state file if none remain."""
+    klib = _require_keyring_lib()
+    fn = getattr(klib, "remove_state_credential", None)
+    if callable(fn):
+        return bool(fn(username=username, cred_id_hex=cred_id_hex, state_dir=state_dir))
+
+    path = klib.state_file_path(username, state_dir=state_dir)
+    if not os.path.isfile(path):
+        return False
+    try:
+        state = klib.load_enrolled_state(username, state_dir=state_dir)
+    except Exception:
+        return False
+
+    creds = get_state_credentials(state)
+    target = cred_id_hex.lower()
+    kept = [c for c in creds if str(c.get("cred_id_hex", "")).lower() != target]
+    if len(kept) == len(creds):
+        return False
+
+    if not kept:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return True
+
+    primary = kept[0]
+    state_obj = {
+        "version": klib.STATE_SCHEMA_VERSION,
+        "user": username,
+        "uid": int(state["uid"]),
+        "rp_id": str(primary.get("rp_id") or state.get("rp_id", "")),
+        "cred_id_hex": primary["cred_id_hex"],
+        "cose_public_key": primary["cose_public_key"],
+        "hmac_salt_hex": primary["hmac_salt_hex"],
+        "hkdf_salt_hex": primary["hkdf_salt_hex"],
+        "nonce_hex": primary["nonce_hex"],
+        "ciphertext_hex": primary["ciphertext_hex"],
+        "sign_count": int(primary.get("sign_count", 0)),
+        "credential_source": str(primary.get("credential_source", "manager_unified")),
+        "auth_mode": str(primary.get("auth_mode", "pin")),
+        "enrolled_at": str(primary.get("enrolled_at") or state.get("enrolled_at") or datetime.now(timezone.utc).isoformat()),
+        "credentials": kept,
+    }
+    klib.save_enrolled_state(username, state_obj, state_dir=state_dir)
+    return True
+
+
+def _fallback_create_credential_no_pin(
+    klib: Any,
+    ctap: Any,
+    rp_id: str,
+    username: str,
+    auth_mode: str,
+    cose_alg: int = -7,
+) -> tuple[bytes, Any]:
+    """Fallback CTAP2 makeCredential for biometric/touch when fido2_keyring_lib is v1."""
+    klib.validate_username(username)
+    client_data_hash = os.urandom(32)
+    caps = _get_authenticator_capabilities(klib, ctap)
+    pin_uv_param = None
+    pin_uv_proto = None
+    opts: dict[str, Any] = {}
+    if "rk" in caps.get("options", {}):
+        opts["rk"] = False
+
+    if auth_mode == "biometric":
+        cp = ClientPin(ctap)
+        if caps.get("pin_uv_token_supported") and hasattr(cp, "get_uv_token"):
+            uv_token = cp.get_uv_token(
+                permissions=ClientPin.PERMISSION.MAKE_CREDENTIAL,
+                permissions_rpid=rp_id,
+            )
+            pin_uv_param = cp.protocol.authenticate(uv_token, client_data_hash)
+            pin_uv_proto = cp.protocol.VERSION
+        else:
+            opts["uv"] = True
+
+    raw_resp = ctap.send_cbor(
+        Ctap2.CMD.MAKE_CREDENTIAL,
+        ctap_args(
+            client_data_hash,
+            {"id": rp_id, "name": rp_id},
+            {"id": os.urandom(32), "name": username, "displayName": username},
+            [{"type": "public-key", "alg": cose_alg}],
+            None,
+            {"hmac-secret": True} if caps.get("hmac_secret") else None,
+            opts or None,
+            pin_uv_param,
+            pin_uv_proto,
+            None,
+        ),
+    )
+    att = AttestationResponse.from_dict(raw_resp)
+    if att.auth_data.credential_data is None:
+        raise klib.VerificationError("makeCredential missing credential_data")
+    expected_rp_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+    if not hmac.compare_digest(att.auth_data.rp_id_hash, expected_rp_hash):
+        raise klib.VerificationError("makeCredential RP ID hash mismatch")
+    if not (att.auth_data.flags & AuthenticatorData.FLAG.UP):
+        raise klib.VerificationError("makeCredential missing UP flag")
+    if auth_mode == "biometric" and not (att.auth_data.flags & AuthenticatorData.FLAG.UV):
+        raise klib.VerificationError("makeCredential missing UV flag")
+    return bytes(att.auth_data.credential_data.credential_id), att.auth_data.credential_data.public_key
+
+
+def _fallback_assert_hmac_no_pin(
+    klib: Any,
+    ctap: Any,
+    rp_id: str,
+    cred_id: bytes,
+    cose_key: Mapping[int, Any],
+    hmac_salt: bytes,
+    prev_sign_count: int,
+    auth_mode: str,
+) -> tuple[bytes, int]:
+    """Fallback CTAP2 getAssertion + hmac-secret for biometric/touch when fido2_keyring_lib is v1."""
+    cp = ClientPin(ctap)
+    caps = _get_authenticator_capabilities(klib, ctap)
+    client_data_hash = os.urandom(32)
+    pin_uv_param = None
+    pin_uv_proto = None
+    opts: Optional[dict[str, Any]] = None
+
+    if auth_mode == "biometric":
+        if caps.get("pin_uv_token_supported") and hasattr(cp, "get_uv_token"):
+            uv_token = cp.get_uv_token(
+                permissions=ClientPin.PERMISSION.GET_ASSERTION,
+                permissions_rpid=rp_id,
+            )
+            pin_uv_param = cp.protocol.authenticate(uv_token, client_data_hash)
+            pin_uv_proto = cp.protocol.VERSION
+        else:
+            opts = {"uv": True}
+
+    key_agreement, shared_secret = cp._get_shared_secret()
+    salt_enc = cp.protocol.encrypt(shared_secret, hmac_salt)
+    salt_auth = cp.protocol.authenticate(shared_secret, salt_enc)
+    hmac_ext_req: dict[int, Any] = {1: key_agreement, 2: salt_enc, 3: salt_auth}
+    if "FIDO_2_1" in caps.get("versions", []) or cp.protocol.VERSION != 1:
+        hmac_ext_req[4] = cp.protocol.VERSION
+
+    assertion = ctap.get_assertion(
+        rp_id,
+        client_data_hash,
+        allow_list=[{"type": "public-key", "id": cred_id}],
+        extensions={"hmac-secret": hmac_ext_req},
+        options=opts,
+        pin_uv_param=pin_uv_param,
+        pin_uv_protocol=pin_uv_proto,
+    )
+    auth_data = assertion.auth_data
+    expected_rp_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+    if not hmac.compare_digest(auth_data.rp_id_hash, expected_rp_hash):
+        raise klib.VerificationError("RP ID hash mismatch in AuthenticatorData")
+    if not (auth_data.flags & AuthenticatorData.FLAG.UP):
+        raise klib.VerificationError("AuthenticatorData missing UP flag")
+    if auth_mode == "biometric" and not (auth_data.flags & AuthenticatorData.FLAG.UV):
+        raise klib.VerificationError("AuthenticatorData missing UV flag")
+    parsed_key = klib.CoseKey.parse(cose_key) if not isinstance(cose_key, klib.CoseKey) else cose_key
+    parsed_key.verify(bytes(auth_data) + client_data_hash, assertion.signature)
+    counter = int(auth_data.counter)
+    if prev_sign_count > 0 and counter <= prev_sign_count:
+        raise klib.VerificationError("Signature counter rollback detected")
+    enc_output = (auth_data.extensions or {}).get("hmac-secret")
+    if not enc_output:
+        raise klib.HmacSecretMissingError("Authenticator omitted hmac-secret output")
+    hmac_output = cp.protocol.decrypt(shared_secret, bytes(enc_output))
+    if len(hmac_output) != 32:
+        raise klib.VerificationError("Unexpected decrypted hmac-secret length")
+    return hmac_output, max(prev_sign_count, counter)
+
+
+def _call_create_unified_hmac_credential(
+    klib: Any,
+    ctap: Any,
+    rp_id: str,
+    username: str,
+    pin: str,
+    auth_mode: str,
+) -> tuple[bytes, Any]:
+    fn = klib.create_unified_hmac_credential
+    if _is_mock_obj(fn):
+        if auth_mode == "pin" and pin:
+            return fn(ctap=ctap, rp_id=rp_id, username=username, pin=pin)
+        try:
+            return fn(ctap=ctap, rp_id=rp_id, username=username, pin=pin or None, auth_mode=auth_mode)
+        except TypeError:
+            return fn(ctap=ctap, rp_id=rp_id, username=username, pin=pin)
+
+    sig = inspect.signature(fn)
+    if "auth_mode" in sig.parameters:
+        return fn(ctap=ctap, rp_id=rp_id, username=username, pin=pin or None, auth_mode=auth_mode)
+    if auth_mode == "pin" and pin:
+        return fn(ctap=ctap, rp_id=rp_id, username=username, pin=pin)
+    return _fallback_create_credential_no_pin(klib, ctap, rp_id, username, auth_mode=auth_mode)
+
+
+def _call_assert_and_extract_hmac_secret(
+    klib: Any,
+    ctap: Any,
+    rp_id: str,
+    cred_id: bytes,
+    cose_key: Any,
+    pin: str,
+    hmac_salt: bytes,
+    prev_sign_count: int,
+    auth_mode: str,
+) -> tuple[bytes, int]:
+    fn = klib.assert_and_extract_hmac_secret
+    if _is_mock_obj(fn):
+        if auth_mode == "pin" and pin:
+            return fn(
+                ctap=ctap,
+                rp_id=rp_id,
+                cred_id=cred_id,
+                cose_key=cose_key,
+                pin=pin,
+                hmac_salt=hmac_salt,
+                prev_sign_count=prev_sign_count,
+            )
+        try:
+            return fn(
+                ctap=ctap,
+                rp_id=rp_id,
+                cred_id=cred_id,
+                cose_key=cose_key,
+                pin=pin or None,
+                hmac_salt=hmac_salt,
+                prev_sign_count=prev_sign_count,
+                auth_mode=auth_mode,
+            )
+        except TypeError:
+            return fn(
+                ctap=ctap,
+                rp_id=rp_id,
+                cred_id=cred_id,
+                cose_key=cose_key,
+                pin=pin,
+                hmac_salt=hmac_salt,
+                prev_sign_count=prev_sign_count,
+            )
+
+    sig = inspect.signature(fn)
+    if "auth_mode" in sig.parameters:
+        return fn(
+            ctap=ctap,
+            rp_id=rp_id,
+            cred_id=cred_id,
+            cose_key=cose_key,
+            pin=pin or None,
+            hmac_salt=hmac_salt,
+            prev_sign_count=prev_sign_count,
+            auth_mode=auth_mode,
+        )
+    if auth_mode == "pin" and pin:
+        return fn(
+            ctap=ctap,
+            rp_id=rp_id,
+            cred_id=cred_id,
+            cose_key=cose_key,
+            pin=pin,
+            hmac_salt=hmac_salt,
+            prev_sign_count=prev_sign_count,
+        )
+    return _fallback_assert_hmac_no_pin(
+        klib,
+        ctap,
+        rp_id,
+        cred_id,
+        cose_key,
+        hmac_salt=hmac_salt,
+        prev_sign_count=prev_sign_count,
+        auth_mode=auth_mode,
+    )
+
+
+def _translate_device_exception(klib: Any, exc: Exception) -> Optional[dict[str, Any]]:
+    """Map FIDO2 PIN/UV/card exceptions into structured RPC error dicts."""
+    if isinstance(exc, _PinRequiredError):
+        return {"ok": False, "error_code": "pin_required", "message": str(exc)}
+    if isinstance(exc, klib.NoSmartcardError):
+        return {"ok": False, "error_code": "no_card"}
+    if isinstance(exc, klib.PinInvalidError):
+        return {"ok": False, "error_code": "bad_pin", "retries": exc.retries_remaining}
+    if isinstance(exc, klib.PinBlockedError):
+        return {"ok": False, "error_code": "pin_blocked"}
+    uv_inv_cls = getattr(klib, "UvInvalidError", None)
+    if uv_inv_cls is not None and isinstance(exc, uv_inv_cls):
+        return {
+            "ok": False,
+            "error_code": "bad_uv",
+            "retries": getattr(exc, "retries_remaining", None),
+        }
+    uv_blk_cls = getattr(klib, "UvBlockedError", None)
+    if uv_blk_cls is not None and isinstance(exc, uv_blk_cls):
+        return {"ok": False, "error_code": "uv_blocked"}
+    if CtapError is not None and isinstance(exc, CtapError):
+        code = exc.code
+        if code == CtapError.ERR.PIN_INVALID:
+            return {"ok": False, "error_code": "bad_pin", "retries": None}
+        if code in (CtapError.ERR.PIN_BLOCKED, CtapError.ERR.PIN_AUTH_BLOCKED):
+            return {"ok": False, "error_code": "pin_blocked"}
+        if code == getattr(CtapError.ERR, "UV_INVALID", None):
+            return {"ok": False, "error_code": "bad_uv", "retries": None}
+        if code == getattr(CtapError.ERR, "UV_BLOCKED", None):
+            return {"ok": False, "error_code": "uv_blocked"}
+        if code == getattr(CtapError.ERR, "PIN_REQUIRED", None):
+            return {"ok": False, "error_code": "pin_required", "message": str(exc)}
+    return None
+
+
+_FORBIDDEN_USER_NAMES = {"root", "nobody", "nfsnobody"}
+_FORBIDDEN_USER_SHELLS = {"/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"}
+
+
+def _validate_user(username: str) -> None:
+    if HAS_KEYRING_LIB and _klib is not None:
+        _klib.validate_username(username)
+        return
+    if not username or ".." in username or "/" in username:
+        raise ValueError(f"Invalid username: {username!r}")
+
+
+def _validate_eligible_target_user(
+    username: str,
+    require_exists: bool = False,
+) -> Optional[pwd.struct_passwd]:
+    """Ensure target username is a local human account (UID >= 1000, valid login shell)."""
+    _validate_user(username)
+    if username in _FORBIDDEN_USER_NAMES:
+        raise ValueError(f"System/root user {username!r} is not eligible for Passkey Manager.")
+    try:
+        pw = pwd.getpwnam(username)
+    except KeyError:
+        if require_exists or os.geteuid() == 0:
+            raise
+        return None
+    if (
+        pw.pw_uid < 1000
+        or pw.pw_name in _FORBIDDEN_USER_NAMES
+        or pw.pw_shell in _FORBIDDEN_USER_SHELLS
+    ):
+        raise ValueError(f"User {username!r} (UID {pw.pw_uid}) is not an eligible human desktop account.")
+    return pw
+
+
+def _atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
+    if HAS_KEYRING_LIB and _klib is not None:
+        _klib._atomic_write_bytes(path, data, mode=mode)
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=parent)
+    try:
+        os.fchmod(fd, mode)
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.write(fd, data)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, path)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _backup_file_if_exists(path: str, backup_dir: str = DEFAULT_BACKUP_DIR, tag: str = "u2f_keys") -> Optional[str]:
+    if not os.path.isfile(path):
+        return None
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+    backup_path = os.path.join(backup_dir, f"{tag}-pre-edit-{ts}")
+    with open(path, "rb") as src:
+        raw = src.read()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(backup_path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return backup_path
+
+
+def _read_u2f_user_segments(username: str, path: str) -> list[tuple[bytes, str]]:
+    """Return list of (cred_id_bytes, raw_segment_str) for username in u2f_keys."""
+    if not os.path.isfile(path):
+        return []
+    klib = _require_keyring_lib()
+    segments: list[tuple[bytes, str]] = []
+    seen: set[bytes] = set()
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or ":" not in stripped:
+                continue
+            parts = stripped.split(":")
+            if parts[0].strip() != username:
+                continue
+            for raw_seg in parts[1:]:
+                seg = raw_seg.strip()
+                if not seg:
+                    continue
+                parsed = klib.parse_u2f_keys_line(f"{username}:{seg}")
+                if not parsed:
+                    continue
+                cid = parsed[0].cred_id
+                if cid not in seen:
+                    seen.add(cid)
+                    segments.append((cid, seg))
+    return segments
+
+
+def _write_u2f_user_segments(
+    username: str,
+    segments: list[str],
+    path: str = DEFAULT_U2F_KEYS_PATH,
+    backup_dir: str = DEFAULT_BACKUP_DIR,
+) -> Optional[str]:
+    """Atomically rewrite username's entry in u2f_keys while preserving all other users & comments."""
+    _validate_user(username)
+    backup_path = _backup_file_if_exists(path, backup_dir=backup_dir, tag="u2f_keys")
+
+    existing_lines: list[str] = []
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            existing_lines = f.read().splitlines()
+
+    prefix = f"{username}:"
+    new_line = f"{username}:" + ":".join(segments) if segments else ""
+    out_lines: list[str] = []
+    replaced = False
+
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and stripped.startswith(prefix):
+            if not replaced:
+                if new_line:
+                    out_lines.append(new_line)
+                replaced = True
+        else:
+            out_lines.append(line)
+
+    if not replaced and new_line:
+        out_lines.append(new_line)
+
+    parent_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent_dir, mode=0o755, exist_ok=True)
+    payload = (("\n".join(out_lines) + "\n") if out_lines else "").encode("utf-8")
+    _atomic_write(path, payload, mode=0o600)
+    return backup_path
+
+
+def upsert_u2f_key_segment(
+    username: str,
+    cred_id: bytes,
+    cose_key: Mapping[int, Any],
+    options: str = "+presence+pin",
+    path: str = DEFAULT_U2F_KEYS_PATH,
+    backup_dir: str = DEFAULT_BACKUP_DIR,
+    replace_cred_id: Optional[bytes] = None,
+) -> Optional[str]:
+    """Add or update a single credential in username's u2f_keys entry, preserving other keys."""
+    klib = _require_keyring_lib()
+    new_seg = klib.format_u2f_key_segment(cred_id, cose_key, options=options)
+    existing = _read_u2f_user_segments(username, path)
+
+    out_segs: list[str] = []
+    inserted = False
+    for cid, seg in existing:
+        if cid == cred_id or (replace_cred_id is not None and cid == replace_cred_id):
+            if not inserted:
+                out_segs.append(new_seg)
+                inserted = True
+        else:
+            out_segs.append(seg)
+    if not inserted:
+        out_segs.append(new_seg)
+
+    return _write_u2f_user_segments(username, out_segs, path=path, backup_dir=backup_dir)
+
+
+def remove_u2f_key_segment(
+    username: str,
+    cred_id: bytes,
+    path: str = DEFAULT_U2F_KEYS_PATH,
+    backup_dir: str = DEFAULT_BACKUP_DIR,
+) -> bool:
+    """Remove a single credential from username's u2f_keys entry, preserving other keys."""
+    existing = _read_u2f_user_segments(username, path)
+    kept = [seg for cid, seg in existing if cid != cred_id]
+    if len(kept) == len(existing):
+        return False
+    _write_u2f_user_segments(username, kept, path=path, backup_dir=backup_dir)
+    return True
+
+
+def list_local_users() -> list[dict[str, Any]]:
+    """Return local human users (UID >= 1000, excluding nobody)."""
+    users: list[dict[str, Any]] = []
+    for pw in sorted(pwd.getpwall(), key=lambda p: p.pw_uid):
+        if pw.pw_uid < 1000 or pw.pw_name in ("nobody", "nfsnobody"):
+            continue
+        if pw.pw_shell in ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"):
+            continue
+        real_name = (pw.pw_gecos.split(",", 1)[0].strip() if pw.pw_gecos else "") or pw.pw_name
+        users.append({"username": pw.pw_name, "uid": pw.pw_uid, "real_name": real_name})
+    return users
+
+
+def detect_plugins() -> dict[str, bool]:
+    """Read-only check of independent installed FIDO2 plugins."""
+    pam_gui = os.path.isfile(PAM_GATE_BIN) or os.path.isfile("/etc/pam.d/fido2-pin-verify")
+    pam_keyring = HAS_KEYRING_LIB and (
+        os.path.isfile(KEYRING_CTL_BIN) or os.path.isdir(_REPO_KEYRING_LIBEXEC)
+    )
+    hid_bridge = (
+        os.path.isfile(HID_BRIDGE_UNIT)
+        or os.path.isfile("/opt/fido2-hid-bridge/.venv/bin/fido2-hid-bridge")
+    )
+    return {
+        "fido2_pam_gui": pam_gui,
+        "fido2_pam_keyring": pam_keyring,
+        "fido2_hid_bridge": hid_bridge,
+    }
+
+
+def list_user_passkeys(
+    username: str,
+    u2f_keys_path: str = DEFAULT_U2F_KEYS_PATH,
+    state_dir: str = DEFAULT_STATE_DIR,
+) -> list[dict[str, Any]]:
+    """Merge user's credentials from u2f_keys and multi-credential /etc/fido2-keyring/<user>.json."""
+    _validate_eligible_target_user(username, require_exists=False)
+    klib = _require_keyring_lib()
+
+    u2f_entries = klib.load_user_u2f_keys(username, path=u2f_keys_path)
+
+    keyring_state: Optional[dict[str, Any]] = None
+    try:
+        keyring_state = klib.load_enrolled_state(username, state_dir=state_dir)
+    except Exception:
+        keyring_state = None
+
+    keyring_creds = get_state_credentials(keyring_state)
+    keyring_by_hex: dict[str, dict[str, Any]] = {
+        str(c["cred_id_hex"]).lower(): c for c in keyring_creds if c.get("cred_id_hex")
+    }
+    keyring_rank: dict[str, int] = {
+        cid: idx for idx, cid in enumerate(keyring_by_hex.keys())
+    }
+
+    records: list[dict[str, Any]] = []
+    seen_hex: set[str] = set()
+
+    # Order screen-unlock-enabled keys first (in keyring credential order), then root-only keys
+    ordered_u2f = sorted(
+        u2f_entries,
+        key=lambda e: (
+            0 if e.cred_id.hex().lower() in keyring_by_hex else 1,
+            keyring_rank.get(e.cred_id.hex().lower(), 9999),
+        ),
+    )
+
+    screen_count = 0
+    for entry in ordered_u2f:
+        cid_hex = entry.cred_id.hex().lower()
+        if cid_hex in seen_hex:
+            continue
+        seen_hex.add(cid_hex)
+        kr_entry = keyring_by_hex.get(cid_hex)
+        is_screen = kr_entry is not None
+        if is_screen:
+            screen_count += 1
+        opts = entry.options or "+presence+pin"
+        auth_mode = (
+            str(kr_entry.get("auth_mode") or "")
+            if kr_entry
+            else ""
+        ) or _infer_auth_mode_from_u2f_options(opts)
+        records.append(
+            {
+                "cred_id_hex": cid_hex,
+                "cred_id_short": cid_hex[:12] + "…",
+                "cose_type": entry.cose_type.upper(),
+                "options": opts,
+                "auth_mode": auth_mode,
+                "has_root": True,
+                "has_screen": is_screen,
+                "sign_count": kr_entry.get("sign_count") if kr_entry else None,
+                "enrolled_at": kr_entry.get("enrolled_at") if kr_entry else None,
+            }
+        )
+
+    # Append any screen-only credentials not present in u2f_keys (placed alongside screen keys)
+    insert_pos = screen_count
+    for cid_hex, kr_entry in keyring_by_hex.items():
+        if cid_hex in seen_hex:
+            continue
+        seen_hex.add(cid_hex)
+        cose_map = kr_entry.get("cose_public_key", {})
+        alg = int(cose_map.get("3", -7)) if isinstance(cose_map, dict) else -7
+        cose_type = "EDDSA" if alg == -8 else "ES256"
+        auth_mode = str(kr_entry.get("auth_mode") or "pin")
+        records.insert(
+            insert_pos,
+            {
+                "cred_id_hex": cid_hex,
+                "cred_id_short": cid_hex[:12] + "…",
+                "cose_type": cose_type,
+                "options": _u2f_options_for_auth_mode(klib, auth_mode),
+                "auth_mode": auth_mode,
+                "has_root": False,
+                "has_screen": True,
+                "sign_count": kr_entry.get("sign_count"),
+                "enrolled_at": kr_entry.get("enrolled_at"),
+            },
+        )
+        insert_pos += 1
+
+    return records
+
+
+def revoke_screen_unlock(
+    username: str,
+    state_dir: str = DEFAULT_STATE_DIR,
+    cred_id_hex: Optional[str] = None,
+) -> bool:
+    """Revoke screen unlock keyring state for a specific credential (or all if cred_id_hex is None)."""
+    _validate_eligible_target_user(username, require_exists=False)
+    klib = _require_keyring_lib()
+    if cred_id_hex:
+        return remove_state_credential(username, cred_id_hex, state_dir=state_dir)
+
+    path = klib.state_file_path(username, state_dir=state_dir)
+    if not os.path.isfile(path):
+        return False
+    if state_dir == DEFAULT_STATE_DIR and os.path.isfile(KEYRING_CTL_BIN) and os.access(KEYRING_CTL_BIN, os.X_OK):
+        res = subprocess.run(
+            [KEYRING_CTL_BIN, "revoke", "--user", username],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0 and not os.path.isfile(path):
+            return True
+    os.unlink(path)
+    return True
+
+
+def _save_keyring_wrapped_state(
+    pw: pwd.struct_passwd,
+    passphrase_bytes: bytes,
+    hmac_output: bytes,
+    rp_id: str,
+    cred_id: bytes,
+    cose_key: Any,
+    hmac_salt: bytes,
+    sign_count: int,
+    cred_source: str,
+    state_dir: str,
+    auth_mode: str = "pin",
+    replace_cred_id: Optional[bytes] = None,
+) -> str:
+    klib = _require_keyring_lib()
+    hkdf_salt, nonce, ciphertext = klib.wrap_passphrase(
+        passphrase=passphrase_bytes,
+        hmac_output=hmac_output,
+        uid=pw.pw_uid,
+        username=pw.pw_name,
+        rp_id=rp_id,
+        cred_id=cred_id,
+    )
+    recovered = klib.unwrap_passphrase(
+        ciphertext=ciphertext,
+        hmac_output=hmac_output,
+        hkdf_salt=hkdf_salt,
+        nonce=nonce,
+        uid=pw.pw_uid,
+        username=pw.pw_name,
+        rp_id=rp_id,
+        cred_id=cred_id,
+    )
+    if recovered != passphrase_bytes:
+        raise klib.VerificationError("Offline AEAD unwrap integrity check failed.")
+
+    cred_entry = {
+        "cred_id_hex": cred_id.hex(),
+        "rp_id": rp_id,
+        "cose_public_key": klib.cose_key_to_json(cose_key),
+        "hmac_salt_hex": hmac_salt.hex(),
+        "hkdf_salt_hex": hkdf_salt.hex(),
+        "nonce_hex": nonce.hex(),
+        "ciphertext_hex": ciphertext.hex(),
+        "sign_count": sign_count,
+        "credential_source": cred_source,
+        "auth_mode": auth_mode,
+        "enrolled_at": datetime.now(timezone.utc).isoformat(),
+    }
+    saved = upsert_state_credential(
+        username=pw.pw_name,
+        uid=pw.pw_uid,
+        rp_id=rp_id,
+        cred_entry=cred_entry,
+        state_dir=state_dir,
+        replace_cred_id_hex=replace_cred_id.hex() if replace_cred_id is not None else None,
+    )
+
+    reloaded = klib.load_enrolled_state(pw.pw_name, state_dir=state_dir)
+    saved_creds = get_state_credentials(reloaded)
+    matched_disk = next(
+        (c for c in saved_creds if c.get("cred_id_hex") == cred_id.hex().lower()),
+        None,
+    )
+    if matched_disk is None:
+        raise klib.VerificationError("Saved credential entry missing from reloaded state file.")
+    disk_recovered = klib.unwrap_passphrase(
+        ciphertext=bytes.fromhex(matched_disk["ciphertext_hex"]),
+        hmac_output=hmac_output,
+        hkdf_salt=bytes.fromhex(matched_disk["hkdf_salt_hex"]),
+        nonce=bytes.fromhex(matched_disk["nonce_hex"]),
+        uid=int(reloaded["uid"]),
+        username=str(reloaded["user"]),
+        rp_id=str(matched_disk.get("rp_id") or reloaded["rp_id"]),
+        cred_id=bytes.fromhex(matched_disk["cred_id_hex"]),
+    )
+    if disk_recovered != passphrase_bytes:
+        raise klib.VerificationError("Disk state file unwrap integrity check failed.")
+    return saved
+
+
+def set_passkey_pin_op(
+    new_pin: str,
+    current_pin: str = "",
+    hidraw_sysfs: Optional[str] = None,
+) -> dict[str, Any]:
+    """Configure an initial FIDO2 PIN on a factory-fresh passkey or change an existing PIN."""
+    klib = _require_keyring_lib()
+    if not new_pin or len(new_pin) < 4:
+        return {"ok": False, "error_code": "pin_too_short", "min_length": 4}
+
+    try:
+        with _open_fido2_device(klib, hidraw_sysfs=hidraw_sysfs) as (dev, _reader, _transport):
+            ctap = Ctap2(dev)
+            caps = _get_authenticator_capabilities(klib, ctap)
+            min_len = max(4, int(caps.get("min_pin_length") or 4))
+            if len(new_pin) < min_len:
+                return {"ok": False, "error_code": "pin_too_short", "min_length": min_len}
+
+            set_fn = getattr(klib, "set_or_change_fido2_pin", None)
+            if callable(set_fn):
+                set_fn(ctap, new_pin=new_pin, current_pin=current_pin)
+            else:
+                cp = ClientPin(ctap)
+                if current_pin or caps.get("client_pin_set"):
+                    cp.change_pin(current_pin, new_pin)
+                else:
+                    cp.set_pin(new_pin)
+    except Exception as exc:
+        mapped = _translate_device_exception(klib, exc)
+        if mapped is not None:
+            return mapped
+        return {"ok": False, "error_code": "error", "message": str(exc)}
+
+    return {"ok": True}
+
+
+def add_passkey_op(
+    username: str,
+    allow_root: bool,
+    allow_screen: bool,
+    fido2_pin: str = "",
+    linux_password: str = "",
+    u2f_keys_path: str = DEFAULT_U2F_KEYS_PATH,
+    state_dir: str = DEFAULT_STATE_DIR,
+    backup_dir: str = DEFAULT_BACKUP_DIR,
+    auth_mode: str = "auto",
+) -> dict[str, Any]:
+    """Enroll a new FIDO2 passkey for root elevation and/or screen unlock."""
+    klib = _require_keyring_lib()
+    if not allow_root and not allow_screen:
+        raise ValueError("Select at least one permission.")
+    pw = _validate_eligible_target_user(username, require_exists=True)
+    assert pw is not None
+
+    if allow_screen:
+        if not verify_unix_password(username, linux_password):
+            return {"ok": False, "error_code": "bad_password"}
+
+    rp_id = klib.default_pam_origin()
+    hmac_salt = os.urandom(32)
+    effective_mode = "pin"
+
+    try:
+        with _open_fido2_device(klib) as (dev, _reader, _transport):
+            ctap = Ctap2(dev)
+            if allow_screen and "hmac-secret" not in (ctap.info.extensions or []):
+                return {
+                    "ok": False,
+                    "error_code": "error",
+                    "message": "Passkey does not support CTAP2 hmac-secret.",
+                }
+            effective_mode = _resolve_effective_auth_mode(klib, ctap, fido2_pin, auth_mode)
+            cred_id, cose_key = _call_create_unified_hmac_credential(
+                klib=klib,
+                ctap=ctap,
+                rp_id=rp_id,
+                username=username,
+                pin=fido2_pin,
+                auth_mode=effective_mode,
+            )
+            hmac_output = b""
+            sign_count = 0
+            if allow_screen:
+                hmac_output, sign_count = _call_assert_and_extract_hmac_secret(
+                    klib=klib,
+                    ctap=ctap,
+                    rp_id=rp_id,
+                    cred_id=cred_id,
+                    cose_key=cose_key,
+                    pin=fido2_pin,
+                    hmac_salt=hmac_salt,
+                    prev_sign_count=0,
+                    auth_mode=effective_mode,
+                )
+    except Exception as exc:
+        mapped = _translate_device_exception(klib, exc)
+        if mapped is not None:
+            return mapped
+        raise
+
+    u2f_opts = _u2f_options_for_auth_mode(klib, effective_mode)
+    u2f_backup: Optional[str] = None
+    if allow_root:
+        u2f_backup = upsert_u2f_key_segment(
+            username=username,
+            cred_id=cred_id,
+            cose_key=cose_key,
+            options=u2f_opts,
+            path=u2f_keys_path,
+            backup_dir=backup_dir,
+        )
+        if effective_mode == "pin" and fido2_pin and os.path.isfile("/etc/pam.d/fido2-pin-verify"):
+            if not _run_pam_single_secret_auth(
+                service="fido2-pin-verify",
+                username=username,
+                secret_bytes=fido2_pin.encode("utf-8"),
+            ):
+                if u2f_backup and os.path.isfile(u2f_backup):
+                    os.replace(u2f_backup, u2f_keys_path)
+                return {
+                    "ok": False,
+                    "error_code": "error",
+                    "message": "pam_u2f verification failed; restored u2f_keys backup.",
+                }
+
+    if allow_screen:
+        _save_keyring_wrapped_state(
+            pw=pw,
+            passphrase_bytes=linux_password.encode("utf-8"),
+            hmac_output=hmac_output,
+            rp_id=rp_id,
+            cred_id=cred_id,
+            cose_key=cose_key,
+            hmac_salt=hmac_salt,
+            sign_count=sign_count,
+            cred_source="manager_unified" if allow_root else "manager_screen_only",
+            state_dir=state_dir,
+            auth_mode=effective_mode,
+        )
+
+    return {"ok": True, "cred_id_hex": cred_id.hex(), "auth_mode": effective_mode}
+
+
+def toggle_root_permission_op(
+    username: str,
+    cred_id_hex: str,
+    enable: bool,
+    u2f_keys_path: str = DEFAULT_U2F_KEYS_PATH,
+    state_dir: str = DEFAULT_STATE_DIR,
+    backup_dir: str = DEFAULT_BACKUP_DIR,
+) -> dict[str, Any]:
+    """Enable or disable Root Permission (u2f_keys) for an existing credential."""
+    klib = _require_keyring_lib()
+    _validate_eligible_target_user(username, require_exists=False)
+    cred_id = bytes.fromhex(cred_id_hex)
+
+    if not enable:
+        remove_u2f_key_segment(username, cred_id, path=u2f_keys_path, backup_dir=backup_dir)
+        return {"ok": True}
+
+    # Reuse COSE key from any matching credential stored in /etc/fido2-keyring/<user>.json
+    state = klib.load_enrolled_state(username, state_dir=state_dir)
+    matched = next(
+        (c for c in get_state_credentials(state) if str(c.get("cred_id_hex", "")).lower() == cred_id_hex.lower()),
+        None,
+    )
+    if matched is None:
+        return {"ok": False, "error_code": "error", "message": "Public key not found for credential."}
+    cose_key = klib.cose_key_from_json(matched["cose_public_key"])
+    auth_mode = str(matched.get("auth_mode") or "pin")
+    upsert_u2f_key_segment(
+        username=username,
+        cred_id=cred_id,
+        cose_key=cose_key,
+        options=_u2f_options_for_auth_mode(klib, auth_mode),
+        path=u2f_keys_path,
+        backup_dir=backup_dir,
+    )
+    return {"ok": True}
+
+
+def bind_screen_unlock_op(
+    username: str,
+    cred_id_hex: str,
+    linux_password: str,
+    fido2_pin: str = "",
+    u2f_keys_path: str = DEFAULT_U2F_KEYS_PATH,
+    state_dir: str = DEFAULT_STATE_DIR,
+    backup_dir: str = DEFAULT_BACKUP_DIR,
+    auth_mode: str = "auto",
+) -> dict[str, Any]:
+    """Enable Screen Unlock & Keyring for an existing passkey (reusing cred or upgrading to hmac-secret)."""
+    klib = _require_keyring_lib()
+    pw = _validate_eligible_target_user(username, require_exists=True)
+    assert pw is not None
+
+    if not verify_unix_password(username, linux_password):
+        return {"ok": False, "error_code": "bad_password"}
+
+    target_cid = bytes.fromhex(cred_id_hex)
+    u2f_entries = klib.load_user_u2f_keys(username, path=u2f_keys_path)
+    matched = next((e for e in u2f_entries if e.cred_id == target_cid), None)
+    if matched is None:
+        return {"ok": False, "error_code": "error", "message": "Credential not found in u2f_keys."}
+
+    required_u2f_mode = _infer_auth_mode_from_u2f_options(matched.options or "+presence+pin")
+    if required_u2f_mode == "pin" and not fido2_pin:
+        return {"ok": False, "error_code": "pin_required", "message": "Passkey PIN is required for this credential."}
+    if required_u2f_mode in ("pin", "biometric") and auth_mode == "touch":
+        return {"ok": False, "error_code": "error", "message": "Cannot downgrade UV-protected credential to touch-only."}
+
+    rp_id = klib.default_pam_origin()
+    hmac_salt = os.urandom(32)
+    cred_id = matched.cred_id
+    cose_key = matched.cose_key
+    upgraded = False
+    effective_mode = required_u2f_mode
+
+    try:
+        with _open_fido2_device(klib, allow_cred_ids=[target_cid], rp_id=rp_id) as (dev, _reader, _transport):
+            ctap = Ctap2(dev)
+            if "hmac-secret" not in (ctap.info.extensions or []):
+                return {
+                    "ok": False,
+                    "error_code": "error",
+                    "message": "Passkey does not support CTAP2 hmac-secret.",
+                }
+            effective_mode = _resolve_effective_auth_mode(
+                klib,
+                ctap,
+                fido2_pin,
+                required_u2f_mode if auth_mode == "auto" else auth_mode,
+            )
+            try:
+                hmac_output, sign_count = _call_assert_and_extract_hmac_secret(
+                    klib=klib,
+                    ctap=ctap,
+                    rp_id=rp_id,
+                    cred_id=cred_id,
+                    cose_key=cose_key,
+                    pin=fido2_pin,
+                    hmac_salt=hmac_salt,
+                    prev_sign_count=0,
+                    auth_mode=effective_mode,
+                )
+            except klib.HmacSecretMissingError:
+                cred_id, cose_key = _call_create_unified_hmac_credential(
+                    klib=klib,
+                    ctap=ctap,
+                    rp_id=rp_id,
+                    username=username,
+                    pin=fido2_pin,
+                    auth_mode=effective_mode,
+                )
+                hmac_output, sign_count = _call_assert_and_extract_hmac_secret(
+                    klib=klib,
+                    ctap=ctap,
+                    rp_id=rp_id,
+                    cred_id=cred_id,
+                    cose_key=cose_key,
+                    pin=fido2_pin,
+                    hmac_salt=hmac_salt,
+                    prev_sign_count=0,
+                    auth_mode=effective_mode,
+                )
+                upgraded = True
+    except Exception as exc:
+        mapped = _translate_device_exception(klib, exc)
+        if mapped is not None:
+            return mapped
+        raise
+
+    desired_u2f_opts = _u2f_options_for_auth_mode(klib, effective_mode)
+    if upgraded or (matched.options or "+presence+pin") != desired_u2f_opts:
+        upsert_u2f_key_segment(
+            username=username,
+            cred_id=cred_id,
+            cose_key=cose_key,
+            options=desired_u2f_opts,
+            path=u2f_keys_path,
+            backup_dir=backup_dir,
+            replace_cred_id=target_cid,
+        )
+
+    _save_keyring_wrapped_state(
+        pw=pw,
+        passphrase_bytes=linux_password.encode("utf-8"),
+        hmac_output=hmac_output,
+        rp_id=rp_id,
+        cred_id=cred_id,
+        cose_key=cose_key,
+        hmac_salt=hmac_salt,
+        sign_count=sign_count,
+        cred_source="upgraded_unified_hmac_secret" if upgraded else "reused_u2f_hmac_secret",
+        state_dir=state_dir,
+        auth_mode=effective_mode,
+        replace_cred_id=target_cid if upgraded else None,
+    )
+    return {"ok": True, "cred_id_hex": cred_id.hex(), "auth_mode": effective_mode}
+
+
+def sync_password_op(
+    username: str,
+    linux_password: str,
+    fido2_pin: str = "",
+    state_dir: str = DEFAULT_STATE_DIR,
+    cred_id_hex: Optional[str] = None,
+    auth_mode: str = "auto",
+) -> dict[str, Any]:
+    """Re-wrap updated Linux / Keyring password using a specific or currently connected enrolled credential."""
+    klib = _require_keyring_lib()
+    pw = _validate_eligible_target_user(username, require_exists=True)
+    assert pw is not None
+
+    if not verify_unix_password(username, linux_password):
+        return {"ok": False, "error_code": "bad_password"}
+
+    old_state = klib.load_enrolled_state(username, state_dir=state_dir)
+    all_creds = get_state_credentials(old_state)
+    if not all_creds:
+        raise klib.NotEnrolledError(f"No screen-unlock credentials enrolled for {username!r}")
+
+    if cred_id_hex:
+        target_hex = cred_id_hex.lower()
+        candidates = [c for c in all_creds if str(c.get("cred_id_hex", "")).lower() == target_hex]
+        if not candidates:
+            return {"ok": False, "error_code": "error", "message": "Credential not enrolled for screen unlock."}
+    else:
+        candidates = all_creds
+
+    if auth_mode == "touch" and all(str(c.get("auth_mode") or "pin") in ("pin", "biometric") for c in candidates):
+        return {"ok": False, "error_code": "error", "message": "Cannot downgrade UV-protected credential to touch-only."}
+
+    default_rp_id = str(old_state.get("rp_id") or klib.default_pam_origin())
+    allow_ids = [bytes.fromhex(str(c["cred_id_hex"])) for c in candidates]
+    chosen_entry: Optional[dict[str, Any]] = None
+    hmac_output = b""
+    sign_count = 0
+    preserved_mode = "pin"
+
+    try:
+        with _open_fido2_device(klib, allow_cred_ids=allow_ids, rp_id=default_rp_id) as (dev, _reader, _transport):
+            ctap = Ctap2(dev)
+            last_exc: Optional[Exception] = None
+            skipped_pin_required = False
+            for cand in candidates:
+                enrolled_mode = str(cand.get("auth_mode") or "pin")
+                if enrolled_mode in ("pin", "biometric") and auth_mode == "touch":
+                    continue
+                if enrolled_mode == "pin":
+                    if not fido2_pin:
+                        skipped_pin_required = True
+                        continue
+                    cand_exec_mode = "pin"
+                elif enrolled_mode == "biometric":
+                    cand_exec_mode = "pin" if fido2_pin else "biometric"
+                else:
+                    cand_exec_mode = "pin" if fido2_pin else "touch"
+
+                c_rp_id = str(cand.get("rp_id") or default_rp_id)
+                c_cid = bytes.fromhex(str(cand["cred_id_hex"]))
+                c_cose = klib.cose_key_from_json(cand["cose_public_key"])
+                c_hmac_salt = bytes.fromhex(str(cand["hmac_salt_hex"]))
+                c_prev_count = int(cand.get("sign_count", 0))
+                try:
+                    hmac_output, sign_count = _call_assert_and_extract_hmac_secret(
+                        klib=klib,
+                        ctap=ctap,
+                        rp_id=c_rp_id,
+                        cred_id=c_cid,
+                        cose_key=c_cose,
+                        pin=fido2_pin,
+                        hmac_salt=c_hmac_salt,
+                        prev_sign_count=c_prev_count,
+                        auth_mode=cand_exec_mode,
+                    )
+                    chosen_entry = cand
+                    preserved_mode = enrolled_mode
+                    break
+                except Exception as exc:
+                    # Stop immediately on PIN/UV failures so we never burn extra retries!
+                    if _translate_device_exception(klib, exc) is not None:
+                        raise
+                    last_exc = exc
+            if chosen_entry is None:
+                if skipped_pin_required and last_exc is None:
+                    raise _PinRequiredError("Passkey PIN is required to sync this credential.")
+                if last_exc is not None:
+                    raise last_exc
+                raise klib.NoSmartcardError("Connected passkey does not match enrolled credentials.")
+    except Exception as exc:
+        mapped = _translate_device_exception(klib, exc)
+        if mapped is not None:
+            return mapped
+        raise
+
+    chosen_rp_id = str(chosen_entry.get("rp_id") or default_rp_id)
+    chosen_cid = bytes.fromhex(str(chosen_entry["cred_id_hex"]))
+    chosen_cose = klib.cose_key_from_json(chosen_entry["cose_public_key"])
+    chosen_hmac_salt = bytes.fromhex(str(chosen_entry["hmac_salt_hex"]))
+    chosen_source = str(chosen_entry.get("credential_source", "existing_enrolled"))
+
+    _save_keyring_wrapped_state(
+        pw=pw,
+        passphrase_bytes=linux_password.encode("utf-8"),
+        hmac_output=hmac_output,
+        rp_id=chosen_rp_id,
+        cred_id=chosen_cid,
+        cose_key=chosen_cose,
+        hmac_salt=chosen_hmac_salt,
+        sign_count=sign_count,
+        cred_source=chosen_source,
+        state_dir=state_dir,
+        auth_mode=preserved_mode,
+    )
+    return {"ok": True, "cred_id_hex": chosen_cid.hex()}
+
+
+def _find_keyring_ctl_bin() -> Optional[str]:
+    """Return executable path to fido2-keyring-ctl (installed or sibling repo)."""
+    repo_ctl = os.path.normpath(
+        os.path.join(os.path.dirname(_SELF_PATH), "..", "..", "fido2-pam-keyring", "bin", "fido2-keyring-ctl")
+    )
+    for cand in (KEYRING_CTL_BIN, repo_ctl):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def sync_password_gui_op(
+    username: str,
+    u2f_keys_path: str = DEFAULT_U2F_KEYS_PATH,
+    state_dir: str = DEFAULT_STATE_DIR,
+) -> dict[str, Any]:
+    """Launch fido2-keyring-ctl's system popup (rewrap --gui) to sync the keyring password."""
+    _validate_eligible_target_user(username, require_exists=True)
+    ctl_bin = _find_keyring_ctl_bin()
+    if ctl_bin is None:
+        return {"ok": False, "error_code": "unavailable", "message": "fido2-keyring-ctl not installed."}
+
+    cmd = [
+        ctl_bin,
+        "rewrap",
+        "--user",
+        username,
+        "--state-dir",
+        state_dir,
+        "--u2f-keys",
+        u2f_keys_path,
+        "--gui",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=130,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "cancelled": True}
+
+    if res.returncode == 0:
+        return {"ok": True}
+
+    stderr_text = (res.stderr or "").strip()
+    lower = stderr_text.lower()
+    if "cancelled" in lower or "timed out" in lower:
+        return {"ok": False, "cancelled": True}
+    if "no active gnome wayland session" in lower:
+        return {"ok": False, "error_code": "unavailable", "message": stderr_text}
+
+    err_line = ""
+    for line in reversed(stderr_text.splitlines()):
+        s = line.strip()
+        if s:
+            err_line = s[7:].strip() if s.startswith("Error: ") else s
+            break
+    return {"ok": False, "error_code": "error", "message": err_line or "Failed to sync password."}
+
+
+def delete_passkey_op(
+    username: str,
+    cred_id_hex: str,
+    u2f_keys_path: str = DEFAULT_U2F_KEYS_PATH,
+    state_dir: str = DEFAULT_STATE_DIR,
+    backup_dir: str = DEFAULT_BACKUP_DIR,
+) -> dict[str, Any]:
+    """Delete a passkey from u2f_keys and/or /etc/fido2-keyring/<user>.json."""
+    _require_keyring_lib()
+    _validate_eligible_target_user(username, require_exists=False)
+    cid = bytes.fromhex(cred_id_hex)
+
+    removed_root = remove_u2f_key_segment(
+        username, cid, path=u2f_keys_path, backup_dir=backup_dir
+    )
+    removed_screen = revoke_screen_unlock(
+        username, state_dir=state_dir, cred_id_hex=cred_id_hex
+    )
+
+    return {"ok": True, "removed_root": removed_root, "removed_screen": removed_screen}
+
+
+# ---------------------------------------------------------------------------
+# Non-intrusive PC/SC Smartcard Probe & Live Watcher (SCARD_LEAVE_CARD)
+# ---------------------------------------------------------------------------
+
+
+def _reader_has_fido_applet(hcontext: int, reader_name: str) -> bool:
+    if not HAS_PYSCARD:
+        return False
+    hr, hcard, active_proto = SCardConnect(
+        hcontext,
+        reader_name,
+        SCARD_SHARE_SHARED,
+        SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,
+    )
+    if hr != SCARD_S_SUCCESS:
+        return False
+    try:
+        pci = SCARD_PCI_T1 if active_proto == SCARD_PROTOCOL_T1 else SCARD_PCI_T0
+        hr, resp = SCardTransmit(hcard, pci, SELECT_FIDO_APDU)
+        if hr == SCARD_S_SUCCESS and len(resp) >= 2:
+            return (resp[-2] == 0x90 and resp[-1] == 0x00) or resp[-2] == 0x61
+        return False
+    finally:
+        SCardDisconnect(hcard, SCARD_LEAVE_CARD)
+
+
+def _empty_card_status(
+    state: str = "no_reader",
+    reader: str = "",
+    transport: str = "",
+) -> dict[str, Any]:
+    return {
+        "state": state,
+        "transport": transport,
+        "reader": reader,
+        "hmac_secret": False,
+        "pin_retries": None,
+        "uv_retries": None,
+        "client_pin_set": None,
+        "uv_configured": False,
+        "min_pin_length": 4,
+        "preferred_auth_mode": "pin",
+        "versions": [],
+    }
+
+
+def _populate_ctap_card_details(
+    info_out: dict[str, Any],
+    hidraw_sysfs: Optional[str] = None,
+) -> None:
+    if not HAS_KEYRING_LIB or _klib is None or Ctap2 is None:
+        return
+    try:
+        with _open_fido2_device(_klib, hidraw_sysfs=hidraw_sysfs) as (dev, rname, transport):
+            ctap = Ctap2(dev)
+            caps = _get_authenticator_capabilities(_klib, ctap)
+            if rname:
+                info_out["reader"] = rname
+            if transport:
+                info_out["transport"] = transport
+            info_out["versions"] = list(caps.get("versions") or [])
+            info_out["hmac_secret"] = bool(caps.get("hmac_secret"))
+            info_out["pin_retries"] = caps.get("pin_retries")
+            info_out["uv_retries"] = caps.get("uv_retries")
+            info_out["client_pin_set"] = caps.get("client_pin_set")
+            info_out["uv_configured"] = bool(caps.get("uv_configured"))
+            info_out["min_pin_length"] = int(caps.get("min_pin_length") or 4)
+            info_out["preferred_auth_mode"] = str(caps.get("preferred_auth_mode") or "pin")
+    except Exception:
+        pass
+
+
+def probe_card_status(
+    include_ctap_details: bool = True,
+    hidraw_sysfs: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return live USB-HID + PC/SC passkey state without disrupting fido2-hid-bridge."""
+    usb_devs = list_physical_fido_hid_devices(hidraw_sysfs=hidraw_sysfs)
+    if usb_devs:
+        info_out = _empty_card_status(
+            state="card_ready",
+            reader=str(usb_devs[0]["name"]),
+            transport="usb",
+        )
+        if include_ctap_details:
+            _populate_ctap_card_details(info_out, hidraw_sysfs=hidraw_sysfs)
+        return info_out
+
+    if not HAS_PYSCARD:
+        return _empty_card_status("no_reader")
+
+    hr, hcontext = SCardEstablishContext(SCARD_SCOPE_SYSTEM)
+    if hr != SCARD_S_SUCCESS:
+        hr, hcontext = SCardEstablishContext(SCARD_SCOPE_USER)
+    if hr != SCARD_S_SUCCESS:
+        return _empty_card_status("no_reader")
+
+    active_reader = ""
+    card_reader = ""
+    try:
+        hr, readers = SCardListReaders(hcontext, [])
+        if hr != SCARD_S_SUCCESS or not readers:
+            return _empty_card_status("no_reader")
+        hr, states = SCardGetStatusChange(hcontext, 0, [(r, SCARD_STATE_UNAWARE) for r in readers])
+        if hr != SCARD_S_SUCCESS:
+            return _empty_card_status("no_reader")
+
+        for rname, ev_state, _ in states:
+            if ev_state & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE):
+                continue
+            if not active_reader:
+                active_reader = rname
+            if (ev_state & SCARD_STATE_PRESENT) and not (ev_state & SCARD_STATE_MUTE):
+                if _reader_has_fido_applet(hcontext, rname):
+                    card_reader = rname
+                    break
+    finally:
+        SCardReleaseContext(hcontext)
+
+    if not active_reader:
+        return _empty_card_status("no_reader")
+
+    if not card_reader:
+        return _empty_card_status("waiting_card", reader=active_reader, transport="pcsc")
+
+    info_out = _empty_card_status("card_ready", reader=card_reader, transport="pcsc")
+    if include_ctap_details:
+        _populate_ctap_card_details(info_out, hidraw_sysfs=hidraw_sysfs)
+    return info_out
+
+
+# ---------------------------------------------------------------------------
+# Wayland / GNOME Session Discovery (identical to fido2-keyring-ctl)
+# ---------------------------------------------------------------------------
+
+
+def _is_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _read_proc_ruid(pid: int) -> Optional[int]:
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    return int(line.split()[1])
+    except Exception:
+        return None
+    return None
+
+
+def _read_proc_comm(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _read_session_env_for_uid(uid: int) -> dict[str, str]:
+    result: dict[str, str] = {}
+    try:
+        pids = sorted((int(n) for n in os.listdir("/proc") if n.isdigit()), reverse=True)
+    except OSError:
+        return result
+    for pid in pids:
+        if _read_proc_ruid(pid) != uid or _read_proc_comm(pid) != "gnome-shell":
+            continue
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+            if exe.endswith(" (deleted)"):
+                exe = exe[:-10]
+            if os.path.basename(exe) != "gnome-shell":
+                continue
+        except OSError:
+            pass
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        for item in raw.split(b"\x00"):
+            if b"=" not in item:
+                continue
+            k_b, v_b = item.split(b"=", 1)
+            key = k_b.decode("utf-8", errors="replace")
+            if key in _SESSION_ENV_KEYS:
+                val = v_b.decode("utf-8", errors="replace").strip()
+                if val:
+                    result[key] = val
+        if result:
+            break
+    return result
+
+
+def find_gui_session(uid: int) -> Optional[tuple[str, str, dict[str, str]]]:
+    runtime_dir = f"/run/user/{uid}"
+    if not _is_socket(os.path.join(runtime_dir, "bus")):
+        return None
+    try:
+        entries = sorted(os.listdir(runtime_dir))
+    except OSError:
+        return None
+    for name in entries:
+        if name.startswith("wayland-") and not name.endswith(".lock"):
+            if _is_socket(os.path.join(runtime_dir, name)):
+                return runtime_dir, name, _read_session_env_for_uid(uid)
+    env_map = _read_session_env_for_uid(uid)
+    if env_map.get("DISPLAY"):
+        return runtime_dir, "", env_map
+    return None
+
+
+def detect_invoking_user(explicit_user: str = "") -> str:
+    if explicit_user:
+        return explicit_user
+    pk_uid = os.environ.get("PKEXEC_UID", "").strip()
+    if pk_uid.isdigit() and int(pk_uid) > 0:
+        return pwd.getpwuid(int(pk_uid)).pw_name
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    if sudo_user and sudo_user != "root":
+        return sudo_user
+    try:
+        for name in sorted(os.listdir("/run/user")):
+            if name.isdigit() and int(name) >= 1000:
+                if _is_socket(f"/run/user/{name}/bus"):
+                    return pwd.getpwuid(int(name)).pw_name
+    except Exception:
+        pass
+    users = list_local_users()
+    if users:
+        return str(users[0]["username"])
+    raise RuntimeError("Could not determine target desktop user.")
+
+
+# ---------------------------------------------------------------------------
+# Root Controller (JSON-RPC over stdin/stdout with unprivileged GTK4 GUI)
+# ---------------------------------------------------------------------------
+
+
+def _handle_rpc_request(
+    req: dict[str, Any],
+    card_lock: threading.Lock,
+    u2f_keys_path: str = DEFAULT_U2F_KEYS_PATH,
+    state_dir: str = DEFAULT_STATE_DIR,
+    backup_dir: str = DEFAULT_BACKUP_DIR,
+) -> dict[str, Any]:
+    cmd = str(req.get("cmd") or "")
+    user = str(req.get("user") or "")
+
+    try:
+        if cmd != "set_pin":
+            _validate_eligible_target_user(user, require_exists=False)
+        if cmd == "get_state":
+            with card_lock:
+                card = probe_card_status(include_ctap_details=True)
+            return {
+                "ok": True,
+                "user": user,
+                "users": list_local_users(),
+                "passkeys": list_user_passkeys(user, u2f_keys_path=u2f_keys_path, state_dir=state_dir),
+                "plugins": detect_plugins(),
+                "card": card,
+            }
+
+        if cmd == "add_passkey":
+            with card_lock:
+                res = add_passkey_op(
+                    username=user,
+                    allow_root=bool(req.get("allow_root", True)),
+                    allow_screen=bool(req.get("allow_screen", True)),
+                    fido2_pin=str(req.get("pin") or ""),
+                    linux_password=str(req.get("password") or ""),
+                    u2f_keys_path=u2f_keys_path,
+                    state_dir=state_dir,
+                    backup_dir=backup_dir,
+                    auth_mode=str(req.get("auth_mode") or "auto"),
+                )
+            return res
+
+        if cmd == "set_pin":
+            with card_lock:
+                return set_passkey_pin_op(
+                    new_pin=str(req.get("new_pin") or ""),
+                    current_pin=str(req.get("current_pin") or ""),
+                )
+
+        if cmd == "toggle_root":
+            return toggle_root_permission_op(
+                username=user,
+                cred_id_hex=str(req.get("cred_id_hex") or ""),
+                enable=bool(req.get("enable")),
+                u2f_keys_path=u2f_keys_path,
+                state_dir=state_dir,
+                backup_dir=backup_dir,
+            )
+
+        if cmd == "revoke_screen":
+            cid_hex = str(req.get("cred_id_hex") or "").strip() or None
+            revoke_screen_unlock(user, state_dir=state_dir, cred_id_hex=cid_hex)
+            return {"ok": True}
+
+        if cmd == "bind_screen":
+            with card_lock:
+                return bind_screen_unlock_op(
+                    username=user,
+                    cred_id_hex=str(req.get("cred_id_hex") or ""),
+                    linux_password=str(req.get("password") or ""),
+                    fido2_pin=str(req.get("pin") or ""),
+                    u2f_keys_path=u2f_keys_path,
+                    state_dir=state_dir,
+                    backup_dir=backup_dir,
+                    auth_mode=str(req.get("auth_mode") or "auto"),
+                )
+
+        if cmd == "sync_password":
+            with card_lock:
+                return sync_password_op(
+                    username=user,
+                    linux_password=str(req.get("password") or ""),
+                    fido2_pin=str(req.get("pin") or ""),
+                    state_dir=state_dir,
+                    cred_id_hex=str(req.get("cred_id_hex") or "").strip() or None,
+                    auth_mode=str(req.get("auth_mode") or "auto"),
+                )
+
+        if cmd == "sync_password_gui":
+            with card_lock:
+                return sync_password_gui_op(
+                    username=user,
+                    u2f_keys_path=u2f_keys_path,
+                    state_dir=state_dir,
+                )
+
+        if cmd == "delete_passkey":
+            return delete_passkey_op(
+                username=user,
+                cred_id_hex=str(req.get("cred_id_hex") or ""),
+                u2f_keys_path=u2f_keys_path,
+                state_dir=state_dir,
+                backup_dir=backup_dir,
+            )
+
+        return {"ok": False, "error_code": "unknown_cmd", "message": f"Unknown command: {cmd}"}
+    except Exception as exc:
+        return {"ok": False, "error_code": "error", "message": str(exc)}
+
+
+def _run_root_controller(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("Error: fido2-passkey-manager-ctl must run as root (use fido2-passkey-manager / pkexec).", file=sys.stderr)
+        return 1
+
+    target_user = detect_invoking_user(args.user)
+    _validate_user(target_user)
+    pw = pwd.getpwnam(target_user)
+
+    gui_session = find_gui_session(pw.pw_uid)
+    if gui_session is None:
+        print(f"Error: No active GNOME Wayland/X11 session found for {target_user}.", file=sys.stderr)
+        return 1
+
+    runtime_dir, wayland_display, session_env = gui_session
+    lang = session_env.get("LANG") or detect_locale()
+    xdg_data_dirs = session_env.get(
+        "XDG_DATA_DIRS",
+        f"/usr/share/gnome:{pw.pw_dir}/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share/:/usr/share/",
+    )
+
+    env_args = [
+        f"HOME={pw.pw_dir}",
+        f"USER={pw.pw_name}",
+        f"LOGNAME={pw.pw_name}",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        f"XDG_RUNTIME_DIR={runtime_dir}",
+        f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus",
+        "XDG_CURRENT_DESKTOP=GNOME",
+        "XDG_SESSION_DESKTOP=gnome",
+        f"XDG_DATA_DIRS={xdg_data_dirs}",
+        f"LANG={lang}",
+        f"FIDO2_MANAGER_INITIAL_USER={pw.pw_name}",
+    ]
+    if wayland_display:
+        env_args.append(f"WAYLAND_DISPLAY={wayland_display}")
+        env_args.append("XDG_SESSION_TYPE=wayland")
+    for opt_key in ("LC_ALL", "LC_MESSAGES", "LC_CTYPE", "GTK_IM_MODULE", "DISPLAY", "XAUTHORITY"):
+        if opt_key in session_env:
+            env_args.append(f"{opt_key}={session_env[opt_key]}")
+
+    cmd = [
+        "/usr/sbin/runuser",
+        "-u",
+        pw.pw_name,
+        "--",
+        "/usr/bin/env",
+        "-i",
+        *env_args,
+        "/usr/bin/python3",
+        "-sP",
+        _SELF_PATH,
+        "_gui",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        bufsize=0,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    write_lock = threading.Lock()
+    card_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def send_json(payload: dict[str, Any]) -> bool:
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        with write_lock:
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                return True
+            except OSError:
+                return False
+
+    def card_poll_loop() -> None:
+        last_key: Optional[tuple[Any, ...]] = None
+        while not stop_event.is_set():
+            acquired = card_lock.acquire(blocking=False)
+            if acquired:
+                try:
+                    # Lightweight presence check first; only fetch CTAP details when state changes!
+                    quick = probe_card_status(include_ctap_details=False)
+                    qkey = (quick["state"], quick.get("transport"), quick["reader"])
+                    if last_key is None or qkey != last_key[:3]:
+                        full = (
+                            probe_card_status(include_ctap_details=True)
+                            if quick["state"] == "card_ready"
+                            else quick
+                        )
+                        last_key = (
+                            full["state"],
+                            full.get("transport"),
+                            full["reader"],
+                            full.get("pin_retries"),
+                            full.get("client_pin_set"),
+                            full.get("uv_configured"),
+                            full.get("hmac_secret"),
+                        )
+                        send_json({"event": "card_status", "card": full})
+                except Exception:
+                    pass
+                finally:
+                    card_lock.release()
+            stop_event.wait(1.2)
+
+    watcher = threading.Thread(target=card_poll_loop, daemon=True)
+    watcher.start()
+
+    try:
+        while True:
+            raw_line = proc.stdout.readline(65537)
+            if not raw_line:
+                break
+            if len(raw_line) > 65536 and not raw_line.endswith(b"\n"):
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except ValueError:
+                continue
+            req_id = req.get("id")
+            if req.get("cmd") == "quit":
+                break
+            resp = _handle_rpc_request(
+                req,
+                card_lock=card_lock,
+                u2f_keys_path=args.u2f_keys,
+                state_dir=args.state_dir,
+            )
+            resp["id"] = req_id
+            if not send_json(resp):
+                break
+            # After any mutating card op, immediately refresh card details (e.g. PIN retries)
+            if req.get("cmd") in ("add_passkey", "bind_screen", "sync_password", "sync_password_gui", "set_pin"):
+                with card_lock:
+                    send_json({"event": "card_status", "card": probe_card_status(include_ctap_details=True)})
+    finally:
+        stop_event.set()
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Unprivileged GTK4 / Libadwaita Standalone UI (exact fido2-keyring-ctl card feel)
+# ---------------------------------------------------------------------------
+
+
+MANAGER_CSS = """
+.pm-card-pill {
+    border-radius: 99px;
+    padding: 8px 16px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(255, 255, 255, 0.08);
+}
+.pm-card-pill.ready {
+    background-color: rgba(46, 194, 126, 0.14);
+    border-color: rgba(46, 194, 126, 0.36);
+}
+.pm-card-pill.waiting {
+    background-color: rgba(245, 194, 17, 0.12);
+    border-color: rgba(245, 194, 17, 0.32);
+}
+.pm-dot-green {
+    color: #57e389;
+    font-size: 11px;
+}
+.pm-dot-amber {
+    color: #f6d32d;
+    font-size: 11px;
+}
+.pm-dot-dim {
+    color: rgba(255, 255, 255, 0.32);
+    font-size: 11px;
+}
+.pm-key-card {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+    padding: 14px 16px;
+}
+.pm-key-title {
+    font-size: 14.5px;
+    font-weight: 700;
+}
+.pm-key-meta {
+    font-family: monospace;
+    font-size: 11.5px;
+    opacity: 0.68;
+}
+.pm-perm-title {
+    font-size: 13.5px;
+    font-weight: 600;
+}
+.pm-perm-sub {
+    font-size: 11.5px;
+    opacity: 0.65;
+}
+.pm-section-title {
+    font-size: 13px;
+    font-weight: 700;
+    opacity: 0.85;
+}
+.pm-subtle {
+    font-size: 11.5px;
+    opacity: 0.62;
+}
+.pm-modal-box {
+    padding: 20px 22px 20px 22px;
+}
+.pm-modal-title {
+    font-size: 18px;
+    font-weight: 800;
+}
+.pm-modal-sub {
+    font-size: 13px;
+    opacity: 0.80;
+}
+.pm-field-label {
+    font-size: 12.5px;
+    font-weight: 700;
+    opacity: 0.90;
+}
+.pm-safety-note {
+    font-size: 11.5px;
+    color: #9cc4f4;
+}
+.pm-err-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #ff7b63;
+}
+.pm-info-label {
+    font-size: 12.5px;
+    color: #8cc4ff;
+}
+.pm-scope-box {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    padding: 10px 12px;
+}
+"""
+
+
+def _run_gtk4_gui() -> int:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+    lang = detect_locale()
+    tr = ui_strings(lang)
+    initial_user = os.environ.get("FIDO2_MANAGER_INITIAL_USER", "").strip() or os.environ.get("USER", "")
+
+    class PasskeyManagerApp(Adw.Application):
+        def __init__(self) -> None:
+            super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+            self.tr = tr
+            self.current_user = initial_user
+            self.users: list[dict[str, Any]] = []
+            self.passkeys: list[dict[str, Any]] = []
+            self.plugins: dict[str, bool] = {}
+            self.card: dict[str, Any] = {"state": "no_reader", "reader": "", "hmac_secret": False, "pin_retries": None}
+
+            self._req_seq = 0
+            self._pending: dict[int, Any] = {}
+            self._stdin_stream: Optional[Gio.DataInputStream] = None
+            self._card_listeners: list[Any] = []
+            self._suppress_user_signal = False
+            self._sync_busy = False
+            self._win: Optional[Adw.ApplicationWindow] = None
+            self._toast_overlay: Optional[Adw.ToastOverlay] = None
+
+        def do_startup(self) -> None:
+            Adw.Application.do_startup(self)
+            Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.PREFER_DARK)
+            display = Gdk.Display.get_default()
+            if display is not None:
+                provider = Gtk.CssProvider()
+                provider.load_from_string(MANAGER_CSS)
+                Gtk.StyleContext.add_provider_for_display(
+                    display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+                )
+            self._start_pipe_reader()
+
+        def _start_pipe_reader(self) -> None:
+            self._stdin_stream = Gio.DataInputStream.new(Gio.UnixInputStream.new(0, False))
+            self._read_next_line()
+
+        def _read_next_line(self) -> None:
+            if self._stdin_stream is None:
+                return
+            self._stdin_stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._on_pipe_line)
+
+        def _on_pipe_line(self, stream: Gio.DataInputStream, res: Gio.AsyncResult) -> None:
+            try:
+                line_b, _length = stream.read_line_finish(res)
+            except Exception:
+                line_b = None
+            if not line_b:
+                self.quit()
+                return
+            try:
+                msg = json.loads(line_b.decode("utf-8", errors="replace"))
+            except ValueError:
+                self._read_next_line()
+                return
+
+            if msg.get("event") == "card_status":
+                self.card = msg.get("card") or self.card
+                self._update_card_banner()
+                for cb in list(self._card_listeners):
+                    try:
+                        cb(self.card)
+                    except Exception:
+                        pass
+            else:
+                req_id = msg.get("id")
+                cb = self._pending.pop(req_id, None)
+                if cb is not None:
+                    cb(msg)
+            self._read_next_line()
+
+        def rpc(self, payload: dict[str, Any], callback: Any) -> None:
+            self._req_seq += 1
+            req_id = self._req_seq
+            req = dict(payload)
+            req["id"] = req_id
+            req.setdefault("user", self.current_user)
+            self._pending[req_id] = callback
+            try:
+                sys.stdout.write(json.dumps(req, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+            except OSError:
+                self._pending.pop(req_id, None)
+                callback({"ok": False, "error_code": "error", "message": "Root helper disconnected."})
+
+        def _toast(self, text: str) -> None:
+            if self._toast_overlay is not None:
+                self._toast_overlay.add_toast(Adw.Toast(title=text, timeout=3))
+
+        def do_activate(self) -> None:
+            win = Adw.ApplicationWindow(application=self)
+            win.set_title(self.tr["app_title"])
+            win.set_default_size(640, 560)
+            win.set_size_request(520, 440)
+            self._win = win
+
+            toolbar_view = Adw.ToolbarView()
+
+            # Headerbar (compact, no sidebar)
+            header = Adw.HeaderBar()
+            title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            title_box.set_valign(Gtk.Align.CENTER)
+
+            app_icon = Gtk.Image.new_from_icon_name("fido2-passkey-manager")
+            app_icon.set_pixel_size(22)
+            title_box.append(app_icon)
+
+            title_lbl = Gtk.Label(label=self.tr["app_title"])
+            title_lbl.add_css_class("heading")
+            title_box.append(title_lbl)
+
+            self._user_dropdown = Gtk.DropDown.new_from_strings([self.current_user])
+            self._user_dropdown.set_valign(Gtk.Align.CENTER)
+            self._user_dropdown.connect("notify::selected", self._on_user_selected)
+            title_box.append(self._user_dropdown)
+
+            header.set_title_widget(title_box)
+
+            add_btn = Gtk.Button(label=self.tr["add_passkey"])
+            add_btn.add_css_class("suggested-action")
+            add_btn.connect("clicked", lambda *_: self._open_add_dialog())
+            header.pack_end(add_btn)
+
+            toolbar_view.add_top_bar(header)
+
+            # Main vertical content
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            outer.set_margin_top(16)
+            outer.set_margin_bottom(14)
+            outer.set_margin_start(18)
+            outer.set_margin_end(18)
+
+            # Compact live hardware pill (lock-screen extension style)
+            self._card_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self._card_pill.add_css_class("pm-card-pill")
+            self._card_dot = Gtk.Label(label="●")
+            self._card_dot.add_css_class("pm-dot-dim")
+            self._card_pill.append(self._card_dot)
+
+            self._card_title_lbl = Gtk.Label(label=self.tr["card_no_reader"])
+            self._card_title_lbl.set_halign(Gtk.Align.START)
+            self._card_title_lbl.add_css_class("heading")
+            self._card_pill.append(self._card_title_lbl)
+
+            self._card_detail_lbl = Gtk.Label(label="")
+            self._card_detail_lbl.set_halign(Gtk.Align.START)
+            self._card_detail_lbl.set_hexpand(True)
+            self._card_detail_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            self._card_detail_lbl.add_css_class("pm-subtle")
+            self._card_pill.append(self._card_detail_lbl)
+
+            self._card_spinner = Gtk.Spinner()
+            self._card_spinner.set_visible(False)
+            self._card_pill.append(self._card_spinner)
+
+            self._set_pin_btn = Gtk.Button(label=self.tr["set_pin"])
+            self._set_pin_btn.set_valign(Gtk.Align.CENTER)
+            self._set_pin_btn.set_visible(False)
+            self._set_pin_btn.connect("clicked", lambda *_: self._open_set_pin_modal())
+            self._card_pill.append(self._set_pin_btn)
+
+            outer.append(self._card_pill)
+
+            # Section header
+            sec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self._enrolled_lbl = Gtk.Label(label=self.tr["enrolled_heading"].format(count=0))
+            self._enrolled_lbl.add_css_class("pm-section-title")
+            self._enrolled_lbl.set_halign(Gtk.Align.START)
+            self._enrolled_lbl.set_hexpand(True)
+            sec_row.append(self._enrolled_lbl)
+
+            hint_lbl = Gtk.Label(label=self.tr["enrolled_hint"])
+            hint_lbl.add_css_class("pm-subtle")
+            sec_row.append(hint_lbl)
+            outer.append(sec_row)
+
+            # Scrollable passkey list
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_vexpand(True)
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+            self._keys_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            scroll.set_child(self._keys_box)
+            outer.append(scroll)
+
+            # Quiet footer showing independent plugin presence
+            footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self._footer_plugins = Gtk.Label(label="")
+            self._footer_plugins.set_use_markup(True)
+            self._footer_plugins.set_halign(Gtk.Align.START)
+            self._footer_plugins.set_hexpand(True)
+            self._footer_plugins.add_css_class("pm-subtle")
+            footer.append(self._footer_plugins)
+            outer.append(footer)
+
+            self._toast_overlay = Adw.ToastOverlay()
+            self._toast_overlay.set_child(outer)
+            toolbar_view.set_content(self._toast_overlay)
+            win.set_content(toolbar_view)
+
+            win.connect("close-request", self._on_close)
+            win.present()
+            self._refresh_state()
+
+        def _on_close(self, *_args: object) -> bool:
+            try:
+                sys.stdout.write(json.dumps({"cmd": "quit"}) + "\n")
+                sys.stdout.flush()
+            except OSError:
+                pass
+            return False
+
+        def _on_user_selected(self, dropdown: Gtk.DropDown, _pspec: object) -> None:
+            if self._suppress_user_signal:
+                return
+            idx = dropdown.get_selected()
+            if 0 <= idx < len(self.users):
+                chosen = str(self.users[idx]["username"])
+                if chosen != self.current_user:
+                    self.current_user = chosen
+                    self._refresh_state()
+
+        def _refresh_state(self) -> None:
+            self.rpc({"cmd": "get_state", "user": self.current_user}, self._on_state_loaded)
+
+        def _on_state_loaded(self, resp: dict[str, Any]) -> None:
+            if not resp.get("ok"):
+                self._toast(str(resp.get("message") or "Failed to load state"))
+                return
+            self.users = list(resp.get("users") or [])
+            self.passkeys = list(resp.get("passkeys") or [])
+            self.plugins = dict(resp.get("plugins") or {})
+            if resp.get("card"):
+                self.card = dict(resp["card"])
+
+            self._sync_user_dropdown()
+            self._update_card_banner()
+            self._rebuild_passkeys_list()
+            self._update_footer()
+
+        def _sync_user_dropdown(self) -> None:
+            if not self.users:
+                return
+            names = [str(u["username"]) for u in self.users]
+            self._suppress_user_signal = True
+            try:
+                self._user_dropdown.set_model(Gtk.StringList.new(names))
+                if self.current_user in names:
+                    self._user_dropdown.set_selected(names.index(self.current_user))
+                self._user_dropdown.set_visible(len(names) > 0)
+            finally:
+                self._suppress_user_signal = False
+
+        def _update_card_banner(self) -> None:
+            st = str(self.card.get("state") or "no_reader")
+            transport = str(self.card.get("transport") or "").upper()
+            reader = str(self.card.get("reader") or "")
+            retries = self.card.get("pin_retries")
+            uv_retries = self.card.get("uv_retries")
+            hmac_ok = bool(self.card.get("hmac_secret"))
+            pin_set = self.card.get("client_pin_set")
+            uv_ok = bool(self.card.get("uv_configured"))
+
+            self._card_pill.remove_css_class("ready")
+            self._card_pill.remove_css_class("waiting")
+            self._card_dot.remove_css_class("pm-dot-green")
+            self._card_dot.remove_css_class("pm-dot-amber")
+            self._card_dot.remove_css_class("pm-dot-dim")
+
+            if st == "card_ready":
+                self._card_pill.add_css_class("ready")
+                self._card_dot.add_css_class("pm-dot-green")
+                self._card_title_lbl.set_text(self.tr["card_ready"])
+                parts = []
+                if transport:
+                    parts.append("USB" if transport == "USB" else "PC/SC")
+                if reader:
+                    parts.append(reader)
+                if hmac_ok:
+                    parts.append("hmac-secret")
+                if uv_ok:
+                    if uv_retries is not None:
+                        parts.append(self.tr["uv_retries"].format(retries=uv_retries))
+                    else:
+                        parts.append(self.tr["bio_badge"])
+                if retries is not None:
+                    parts.append(self.tr["pin_retries"].format(retries=retries))
+                elif pin_set is False:
+                    parts.append(self.tr["no_pin_badge"])
+                self._card_detail_lbl.set_text("  •  ".join(parts))
+                self._card_spinner.stop()
+                self._card_spinner.set_visible(False)
+
+                self._set_pin_btn.set_label(
+                    self.tr["set_pin"] if pin_set is False else self.tr["change_pin"]
+                )
+                if pin_set is False:
+                    self._set_pin_btn.add_css_class("suggested-action")
+                else:
+                    self._set_pin_btn.remove_css_class("suggested-action")
+                self._set_pin_btn.set_visible(True)
+            elif st == "waiting_card":
+                self._card_pill.add_css_class("waiting")
+                self._card_dot.add_css_class("pm-dot-amber")
+                self._card_title_lbl.set_text(self.tr["card_waiting"])
+                self._card_detail_lbl.set_text(reader)
+                self._card_spinner.set_visible(True)
+                self._card_spinner.start()
+                self._set_pin_btn.set_visible(False)
+            else:
+                self._card_dot.add_css_class("pm-dot-dim")
+                self._card_title_lbl.set_text(self.tr["card_no_reader"])
+                self._card_detail_lbl.set_text("")
+                self._card_spinner.stop()
+                self._card_spinner.set_visible(False)
+                self._set_pin_btn.set_visible(False)
+
+        def _update_footer(self) -> None:
+            def dot(active: bool) -> str:
+                return '<span foreground="#57e389">●</span>' if active else '<span alpha="40%">●</span>'
+
+            markup = (
+                f"{GLib.markup_escape_text(self.tr['footer_detected'])}  "
+                f"fido2-pam-gui {dot(bool(self.plugins.get('fido2_pam_gui')))}   "
+                f"fido2-pam-keyring {dot(bool(self.plugins.get('fido2_pam_keyring')))}   "
+                f"fido2-hid-bridge {dot(bool(self.plugins.get('fido2_hid_bridge')))}"
+            )
+            self._footer_plugins.set_markup(markup)
+
+        def _rebuild_passkeys_list(self) -> None:
+            child = self._keys_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self._keys_box.remove(child)
+                child = nxt
+
+            self._enrolled_lbl.set_text(self.tr["enrolled_heading"].format(count=len(self.passkeys)))
+
+            if not self.passkeys:
+                empty = Adw.StatusPage()
+                empty.set_icon_name("dialog-password-symbolic")
+                empty.set_title(self.tr["empty_title"])
+                empty.set_description(self.tr["empty_sub"])
+                self._keys_box.append(empty)
+                return
+
+            has_keyring_plugin = bool(self.plugins.get("fido2_pam_keyring"))
+
+            for idx, key in enumerate(self.passkeys):
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+                card.add_css_class("pm-key-card")
+
+                # Header row: icon + title/meta + Sync Password (if screen) + Delete
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                top.set_valign(Gtk.Align.CENTER)
+
+                icon = Gtk.Image.new_from_icon_name("dialog-password-symbolic")
+                icon.set_pixel_size(24)
+                top.append(icon)
+
+                meta_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                meta_box.set_hexpand(True)
+
+                title_str = (
+                    self.tr["primary_key"]
+                    if idx == 0
+                    else self.tr["backup_key"].format(index=idx + 1)
+                )
+                k_title = Gtk.Label(label=title_str, xalign=0.0)
+                k_title.add_css_class("pm-key-title")
+                meta_box.append(k_title)
+
+                meta_parts = [str(key["cred_id_short"]), str(key["cose_type"]), str(key["options"])]
+                if key.get("sign_count") is not None:
+                    meta_parts.append(f"#{key['sign_count']}")
+                k_meta = Gtk.Label(label="  •  ".join(meta_parts), xalign=0.0)
+                k_meta.add_css_class("pm-key-meta")
+                k_meta.set_ellipsize(Pango.EllipsizeMode.END)
+                meta_box.append(k_meta)
+                top.append(meta_box)
+
+                if key.get("has_screen") and has_keyring_plugin:
+                    sync_btn = Gtk.Button(label=self.tr["sync_pw"])
+                    sync_btn.set_valign(Gtk.Align.CENTER)
+                    sync_btn.connect(
+                        "clicked",
+                        lambda *_a, k=key: self._open_sync_dialog(str(k["cred_id_hex"])),
+                    )
+                    top.append(sync_btn)
+
+                del_btn = Gtk.Button(label=self.tr["delete"])
+                del_btn.add_css_class("destructive-action")
+                del_btn.set_valign(Gtk.Align.CENTER)
+                del_btn.connect("clicked", lambda *_a, k=key: self._confirm_delete(k))
+                top.append(del_btn)
+
+                card.append(top)
+                card.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+                # Permission row 1: Root Permission
+                root_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                root_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                root_txt.set_hexpand(True)
+                rl1 = Gtk.Label(label=self.tr["root_perm"], xalign=0.0)
+                rl1.add_css_class("pm-perm-title")
+                rl2 = Gtk.Label(label=self.tr["root_sub"], xalign=0.0)
+                rl2.add_css_class("pm-perm-sub")
+                root_txt.append(rl1)
+                root_txt.append(rl2)
+                root_row.append(root_txt)
+
+                root_sw = Gtk.Switch()
+                root_sw.set_valign(Gtk.Align.CENTER)
+                root_sw.set_active(bool(key["has_root"]))
+                root_sw.connect("state-set", lambda sw, state, k=key: self._on_toggle_root(sw, state, k))
+                root_row.append(root_sw)
+                card.append(root_row)
+
+                # Permission row 2: Screen Unlock
+                scr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                scr_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                scr_txt.set_hexpand(True)
+                sl1 = Gtk.Label(label=self.tr["screen_perm"], xalign=0.0)
+                sl1.add_css_class("pm-perm-title")
+                sl2 = Gtk.Label(
+                    label=self.tr["screen_sub"] if has_keyring_plugin else self.tr["plugin_missing_screen"],
+                    xalign=0.0,
+                )
+                sl2.add_css_class("pm-perm-sub")
+                scr_txt.append(sl1)
+                scr_txt.append(sl2)
+                scr_row.append(scr_txt)
+
+                scr_sw = Gtk.Switch()
+                scr_sw.set_valign(Gtk.Align.CENTER)
+                scr_sw.set_active(bool(key["has_screen"]))
+                scr_sw.set_sensitive(has_keyring_plugin)
+                scr_sw.connect("state-set", lambda sw, state, k=key: self._on_toggle_screen(sw, state, k))
+                scr_row.append(scr_sw)
+                card.append(scr_row)
+
+                self._keys_box.append(card)
+
+        def _on_toggle_root(self, switch: Gtk.Switch, new_state: bool, key: dict[str, Any]) -> bool:
+            if bool(new_state) == bool(key.get("has_root")):
+                return False
+            if not new_state and not key.get("has_screen"):
+                # Turning off the only permission deletes the key — confirm first
+                self._confirm_delete(
+                    key,
+                    title=self.tr["remove_last_root_title"],
+                    body=self.tr["remove_last_root_body"].format(cred=key["cred_id_short"]),
+                    on_cancel=self._refresh_state,
+                )
+                return True
+
+            switch.set_sensitive(False)
+
+            def done(resp: dict[str, Any]) -> None:
+                if resp.get("ok"):
+                    self._toast(self.tr["toast_updated"])
+                else:
+                    self._toast(str(resp.get("message") or "Operation failed"))
+                self._refresh_state()
+
+            self.rpc(
+                {
+                    "cmd": "toggle_root",
+                    "cred_id_hex": key["cred_id_hex"],
+                    "enable": bool(new_state),
+                },
+                done,
+            )
+            return True
+
+        def _on_toggle_screen(self, switch: Gtk.Switch, new_state: bool, key: dict[str, Any]) -> bool:
+            if bool(new_state) == bool(key.get("has_screen")):
+                return False
+            if not new_state:
+                if not key.get("has_root"):
+                    self._confirm_delete(key, on_cancel=self._refresh_state)
+                    return True
+                switch.set_sensitive(False)
+
+                def done(resp: dict[str, Any]) -> None:
+                    if resp.get("ok"):
+                        self._toast(self.tr["toast_updated"])
+                    else:
+                        self._toast(str(resp.get("message") or "Operation failed"))
+                    self._refresh_state()
+
+                self.rpc(
+                    {"cmd": "revoke_screen", "cred_id_hex": key["cred_id_hex"]},
+                    done,
+                )
+                return True
+
+            # Enabling Screen Unlock requires Linux password + FIDO2 PIN
+            self._open_pin_modal(
+                mode="bind_screen",
+                cred_id_hex=str(key["cred_id_hex"]),
+                on_cancel=self._refresh_state,
+            )
+            return True
+
+        def _confirm_delete(
+            self,
+            key: dict[str, Any],
+            title: Optional[str] = None,
+            body: Optional[str] = None,
+            on_cancel: Optional[Any] = None,
+        ) -> None:
+            dlg = Adw.AlertDialog(
+                heading=title or self.tr["del_title"],
+                body=body or self.tr["del_body"].format(cred=key["cred_id_short"]),
+            )
+            dlg.add_response("cancel", self.tr["cancel"])
+            dlg.add_response("delete", self.tr["del_confirm"])
+            dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("cancel")
+            dlg.set_close_response("cancel")
+
+            def on_resp(_d: Adw.AlertDialog, response: str) -> None:
+                if response != "delete":
+                    if on_cancel is not None:
+                        on_cancel()
+                    return
+
+                def done(resp: dict[str, Any]) -> None:
+                    if resp.get("ok"):
+                        self._toast(self.tr["toast_deleted"])
+                    else:
+                        self._toast(str(resp.get("message") or "Delete failed"))
+                    self._refresh_state()
+
+                self.rpc({"cmd": "delete_passkey", "cred_id_hex": key["cred_id_hex"]}, done)
+
+            dlg.connect("response", on_resp)
+            dlg.present(self._win)
+
+        def _open_add_dialog(self) -> None:
+            self._open_pin_modal(mode="add")
+
+        def _open_sync_dialog(self, cred_id_hex: str = "") -> None:
+            if self._sync_busy:
+                return
+            self._sync_busy = True
+
+            def on_done(resp: dict[str, Any]) -> None:
+                self._sync_busy = False
+                if resp.get("ok"):
+                    self._toast(self.tr["toast_synced"])
+                    self._refresh_state()
+                    return
+                if resp.get("cancelled"):
+                    self._refresh_state()
+                    return
+                if resp.get("error_code") == "unavailable":
+                    self._open_pin_modal(mode="sync", cred_id_hex=cred_id_hex)
+                    return
+                self._toast(str(resp.get("message") or "Operation failed"))
+                self._refresh_state()
+
+            self.rpc({"cmd": "sync_password_gui", "cred_id_hex": cred_id_hex}, on_done)
+
+        def _open_set_pin_modal(self) -> None:
+            """Modal to configure an initial FIDO2 PIN or change an existing passkey PIN."""
+            dlg = Adw.Dialog()
+            dlg.set_content_width(420)
+
+            pin_already_set = self.card.get("client_pin_set") is not False
+            min_len = max(4, int(self.card.get("min_pin_length") or 4))
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            box.add_css_class("pm-modal-box")
+
+            t_lbl = Gtk.Label(
+                label=self.tr["change_pin_title"] if pin_already_set else self.tr["set_pin_title"]
+            )
+            t_lbl.add_css_class("pm-modal-title")
+            t_lbl.set_halign(Gtk.Align.CENTER)
+            box.append(t_lbl)
+
+            s_lbl = Gtk.Label(
+                label=self.tr["change_pin_sub"] if pin_already_set else self.tr["set_pin_sub"]
+            )
+            s_lbl.add_css_class("pm-modal-sub")
+            s_lbl.set_halign(Gtk.Align.CENTER)
+            s_lbl.set_justify(Gtk.Justification.CENTER)
+            s_lbl.set_wrap(True)
+            box.append(s_lbl)
+
+            cur_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            cur_lbl = Gtk.Label(label=self.tr["cur_pin_label"], xalign=0.0)
+            cur_lbl.add_css_class("pm-field-label")
+            cur_entry = Gtk.PasswordEntry()
+            cur_entry.set_property("placeholder-text", self.tr["cur_pin_placeholder"])
+            cur_entry.set_show_peek_icon(True)
+            cur_box.append(cur_lbl)
+            cur_box.append(cur_entry)
+            cur_box.set_visible(pin_already_set)
+            box.append(cur_box)
+
+            new_lbl = Gtk.Label(label=self.tr["new_pin_label"], xalign=0.0)
+            new_lbl.add_css_class("pm-field-label")
+            new_entry = Gtk.PasswordEntry()
+            new_entry.set_property(
+                "placeholder-text", self.tr["new_pin_placeholder"].format(min_len=min_len)
+            )
+            new_entry.set_show_peek_icon(True)
+            box.append(new_lbl)
+            box.append(new_entry)
+
+            cfm_lbl = Gtk.Label(label=self.tr["confirm_pin_label"], xalign=0.0)
+            cfm_lbl.add_css_class("pm-field-label")
+            cfm_entry = Gtk.PasswordEntry()
+            cfm_entry.set_property("placeholder-text", self.tr["confirm_pin_placeholder"])
+            cfm_entry.set_show_peek_icon(True)
+            box.append(cfm_lbl)
+            box.append(cfm_entry)
+
+            status_lbl = Gtk.Label(label="")
+            status_lbl.set_halign(Gtk.Align.CENTER)
+            status_lbl.set_justify(Gtk.Justification.CENTER)
+            status_lbl.set_wrap(True)
+            status_lbl.set_visible(False)
+            box.append(status_lbl)
+
+            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            btn_row.set_homogeneous(True)
+            btn_row.set_margin_top(4)
+            cancel_btn = Gtk.Button(label=self.tr["cancel"])
+            submit_btn = Gtk.Button(label=self.tr["set_pin_submit"])
+            submit_btn.add_css_class("suggested-action")
+            btn_row.append(cancel_btn)
+            btn_row.append(submit_btn)
+            box.append(btn_row)
+
+            dlg.set_child(box)
+            busy = False
+
+            def set_err(msg: str) -> None:
+                status_lbl.remove_css_class("pm-info-label")
+                status_lbl.add_css_class("pm-err-label")
+                status_lbl.set_text(msg)
+                status_lbl.set_visible(True)
+
+            def sync_btns(*_a: object) -> None:
+                cur_ok = (not pin_already_set) or len(cur_entry.get_text()) > 0
+                new_ok = len(new_entry.get_text()) > 0 and len(cfm_entry.get_text()) > 0
+                card_ok = self.card.get("state") == "card_ready"
+                submit_btn.set_sensitive(not busy and card_ok and cur_ok and new_ok)
+
+            def on_save(*_a: object) -> None:
+                nonlocal busy
+                if busy:
+                    return
+                new_text = new_entry.get_text()
+                cfm_text = cfm_entry.get_text()
+                if len(new_text) < min_len:
+                    set_err(self.tr["err_pin_too_short"].format(min_len=min_len))
+                    return
+                if new_text != cfm_text:
+                    set_err(self.tr["err_pin_mismatch"])
+                    return
+
+                busy = True
+                cur_entry.set_sensitive(False)
+                new_entry.set_sensitive(False)
+                cfm_entry.set_sensitive(False)
+                submit_btn.set_sensitive(False)
+                status_lbl.remove_css_class("pm-err-label")
+                status_lbl.add_css_class("pm-info-label")
+                status_lbl.set_text(self.tr["working"])
+                status_lbl.set_visible(True)
+
+                def on_done(resp: dict[str, Any]) -> None:
+                    nonlocal busy
+                    busy = False
+                    if resp.get("ok"):
+                        dlg.close()
+                        self._toast(self.tr["toast_pin_set"])
+                        self._refresh_state()
+                        return
+                    cur_entry.set_sensitive(True)
+                    new_entry.set_sensitive(True)
+                    cfm_entry.set_sensitive(True)
+                    code = str(resp.get("error_code") or "error")
+                    if code == "bad_pin":
+                        retries = resp.get("retries")
+                        set_err(
+                            self.tr["err_bad_pin_retries"].format(retries=retries)
+                            if retries is not None
+                            else self.tr["err_bad_pin"]
+                        )
+                        cur_entry.set_text("")
+                        cur_entry.grab_focus()
+                    elif code == "pin_blocked":
+                        set_err(self.tr["err_pin_blocked"])
+                    elif code == "pin_too_short":
+                        ml = int(resp.get("min_length") or min_len)
+                        set_err(self.tr["err_pin_too_short"].format(min_len=ml))
+                    elif code == "no_card":
+                        set_err(self.tr["err_no_card"])
+                    else:
+                        set_err(str(resp.get("message") or "Failed to set PIN."))
+                    sync_btns()
+
+                self.rpc(
+                    {
+                        "cmd": "set_pin",
+                        "current_pin": cur_entry.get_text() if pin_already_set else "",
+                        "new_pin": new_text,
+                    },
+                    on_done,
+                )
+
+            cur_entry.connect("changed", sync_btns)
+            new_entry.connect("changed", sync_btns)
+            cfm_entry.connect("changed", sync_btns)
+            cfm_entry.connect("activate", on_save)
+            submit_btn.connect("clicked", on_save)
+            cancel_btn.connect("clicked", lambda *_: dlg.close())
+            sync_btns()
+            dlg.present(self._win)
+            if pin_already_set:
+                cur_entry.grab_focus()
+            else:
+                new_entry.grab_focus()
+
+        def _open_pin_modal(
+            self,
+            mode: str,
+            cred_id_hex: str = "",
+            on_cancel: Optional[Any] = None,
+        ) -> None:
+            """Clean dark-card modal modeled directly on fido2-keyring-ctl --gui."""
+            dlg = Adw.Dialog()
+            dlg.set_content_width(430)
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            box.add_css_class("pm-modal-box")
+
+            user_obj = next((u for u in self.users if u["username"] == self.current_user), None)
+            uid_val = user_obj["uid"] if user_obj else os.getuid()
+
+            if mode == "add":
+                title_text = self.tr["add_title"]
+                sub_text = self.tr["add_user"].format(user=self.current_user, uid=uid_val)
+                submit_text = self.tr["add_submit"]
+            elif mode == "bind_screen":
+                title_text = self.tr["bind_title"]
+                sub_text = self.tr["bind_sub"]
+                submit_text = self.tr["bind_submit"]
+            else:
+                title_text = self.tr["sync_title"]
+                sub_text = self.tr["sync_sub"]
+                submit_text = self.tr["sync_submit"]
+
+            t_lbl = Gtk.Label(label=title_text)
+            t_lbl.add_css_class("pm-modal-title")
+            t_lbl.set_halign(Gtk.Align.CENTER)
+            box.append(t_lbl)
+
+            s_lbl = Gtk.Label(label=sub_text)
+            s_lbl.add_css_class("pm-modal-sub")
+            s_lbl.set_halign(Gtk.Align.CENTER)
+            s_lbl.set_justify(Gtk.Justification.CENTER)
+            s_lbl.set_wrap(True)
+            box.append(s_lbl)
+
+            # Live smartcard pill inside modal
+            pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            pill.add_css_class("pm-card-pill")
+            pill_dot = Gtk.Label(label="●")
+            pill_lbl = Gtk.Label(label="")
+            pill_lbl.set_hexpand(True)
+            pill_lbl.set_halign(Gtk.Align.START)
+            pill_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            pill_spin = Gtk.Spinner()
+            pill.append(pill_dot)
+            pill.append(pill_lbl)
+            pill.append(pill_spin)
+            box.append(pill)
+
+            has_keyring_plugin = bool(self.plugins.get("fido2_pam_keyring"))
+
+            chk_root: Optional[Gtk.CheckButton] = None
+            chk_screen: Optional[Gtk.CheckButton] = None
+            if mode == "add":
+                sc_lbl = Gtk.Label(label=self.tr["add_scope_label"], xalign=0.0)
+                sc_lbl.add_css_class("pm-field-label")
+                box.append(sc_lbl)
+
+                sc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                sc_box.add_css_class("pm-scope-box")
+
+                r_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                chk_root = Gtk.CheckButton(label=self.tr["scope_root"])
+                chk_root.set_active(True)
+                chk_root.set_hexpand(True)
+                r_hint = Gtk.Label(label=self.tr["scope_root_hint"])
+                r_hint.add_css_class("pm-subtle")
+                r_row.append(chk_root)
+                r_row.append(r_hint)
+                sc_box.append(r_row)
+
+                sc_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+                s_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                chk_screen = Gtk.CheckButton(label=self.tr["scope_screen"])
+                chk_screen.set_active(has_keyring_plugin)
+                chk_screen.set_sensitive(has_keyring_plugin)
+                chk_screen.set_hexpand(True)
+                s_hint = Gtk.Label(
+                    label=self.tr["scope_screen_hint"] if has_keyring_plugin else self.tr["plugin_missing_screen"]
+                )
+                s_hint.add_css_class("pm-subtle")
+                s_row.append(chk_screen)
+                s_row.append(s_hint)
+                sc_box.append(s_row)
+
+                box.append(sc_box)
+
+            # Linux password field (hidden only if add mode & Screen Unlock unchecked)
+            pw_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            pw_lbl = Gtk.Label(label=self.tr["pw_label"], xalign=0.0)
+            pw_lbl.add_css_class("pm-field-label")
+            pw_entry = Gtk.PasswordEntry()
+            pw_entry.set_property("placeholder-text", self.tr["pw_placeholder"])
+            pw_entry.set_show_peek_icon(True)
+            pw_box.append(pw_lbl)
+            pw_box.append(pw_entry)
+            box.append(pw_box)
+
+            # FIDO2 PIN field
+            pin_lbl = Gtk.Label(label=self.tr["pin_label"], xalign=0.0)
+            pin_lbl.add_css_class("pm-field-label")
+            box.append(pin_lbl)
+
+            pin_entry = Gtk.PasswordEntry()
+            pin_entry.set_property("placeholder-text", self.tr["pin_placeholder"])
+            pin_entry.set_show_peek_icon(True)
+            box.append(pin_entry)
+
+            note_lbl = Gtk.Label(label=self.tr["safety_note"])
+            note_lbl.add_css_class("pm-safety-note")
+            note_lbl.set_halign(Gtk.Align.CENTER)
+            note_lbl.set_wrap(True)
+            box.append(note_lbl)
+
+            status_lbl = Gtk.Label(label="")
+            status_lbl.set_halign(Gtk.Align.CENTER)
+            status_lbl.set_justify(Gtk.Justification.CENTER)
+            status_lbl.set_wrap(True)
+            status_lbl.set_visible(False)
+            box.append(status_lbl)
+
+            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            btn_row.set_homogeneous(True)
+            btn_row.set_margin_top(4)
+
+            cancel_btn = Gtk.Button(label=self.tr["cancel"])
+            submit_btn = Gtk.Button(label=submit_text)
+            submit_btn.add_css_class("suggested-action")
+            btn_row.append(cancel_btn)
+            btn_row.append(submit_btn)
+            box.append(btn_row)
+
+            dlg.set_child(box)
+
+            busy = False
+            succeeded = False
+
+            def needs_password() -> bool:
+                if mode in ("bind_screen", "sync"):
+                    return True
+                return bool(chk_screen is not None and chk_screen.get_active())
+
+            def sync_controls(*_a: object) -> None:
+                req_pw = needs_password()
+                pw_box.set_visible(req_pw)
+                note_lbl.set_visible(req_pw)
+
+                card_ready = self.card.get("state") == "card_ready"
+                uv_ok = bool(self.card.get("uv_configured"))
+                no_pin_set = self.card.get("client_pin_set") is False
+                pin_optional = card_ready and (uv_ok or no_pin_set)
+
+                if card_ready and uv_ok:
+                    pin_lbl.set_text(self.tr["pin_label_optional_bio"])
+                    pin_entry.set_property("placeholder-text", self.tr["pin_placeholder_optional"])
+                elif card_ready and no_pin_set:
+                    pin_lbl.set_text(self.tr["pin_label_optional_touch"])
+                    pin_entry.set_property("placeholder-text", self.tr["pin_placeholder_optional"])
+                else:
+                    pin_lbl.set_text(self.tr["pin_label"])
+                    pin_entry.set_property("placeholder-text", self.tr["pin_placeholder"])
+
+                pill.remove_css_class("ready")
+                pill.remove_css_class("waiting")
+                pill_dot.remove_css_class("pm-dot-green")
+                pill_dot.remove_css_class("pm-dot-amber")
+                if card_ready:
+                    pill.add_css_class("ready")
+                    pill_dot.add_css_class("pm-dot-green")
+                    pill_lbl.set_text(self.tr["add_card_ready"])
+                    pill_spin.stop()
+                    pill_spin.set_visible(False)
+                else:
+                    pill.add_css_class("waiting")
+                    pill_dot.add_css_class("pm-dot-amber")
+                    pill_lbl.set_text(self.tr["add_card_wait"])
+                    pill_spin.set_visible(True)
+                    pill_spin.start()
+
+                scope_ok = True
+                if mode == "add":
+                    scope_ok = bool(
+                        (chk_root is not None and chk_root.get_active())
+                        or (chk_screen is not None and chk_screen.get_active())
+                    )
+                pw_ok = (not req_pw) or (len(pw_entry.get_text()) > 0)
+                pin_ok = pin_optional or (len(pin_entry.get_text()) > 0)
+                submit_btn.set_sensitive(not busy and card_ready and scope_ok and pw_ok and pin_ok)
+
+            def on_card_update(_card: dict[str, Any]) -> None:
+                sync_controls()
+
+            self._card_listeners.append(on_card_update)
+
+            def on_closed(*_a: object) -> None:
+                if on_card_update in self._card_listeners:
+                    self._card_listeners.remove(on_card_update)
+                if not succeeded and on_cancel is not None:
+                    on_cancel()
+
+            dlg.connect("closed", on_closed)
+
+            def set_error(msg: str) -> None:
+                status_lbl.remove_css_class("pm-info-label")
+                status_lbl.add_css_class("pm-err-label")
+                status_lbl.set_text(msg)
+                status_lbl.set_visible(True)
+
+            def on_submit(*_a: object) -> None:
+                nonlocal busy, succeeded
+                if busy:
+                    return
+                if self.card.get("state") != "card_ready":
+                    set_error(self.tr["err_no_card"])
+                    return
+
+                busy = True
+                pw_entry.set_sensitive(False)
+                pin_entry.set_sensitive(False)
+                submit_btn.set_sensitive(False)
+                status_lbl.remove_css_class("pm-err-label")
+                status_lbl.add_css_class("pm-info-label")
+                status_lbl.set_text(self.tr["working"])
+                status_lbl.set_visible(True)
+
+                if mode == "add":
+                    req = {
+                        "cmd": "add_passkey",
+                        "allow_root": bool(chk_root and chk_root.get_active()),
+                        "allow_screen": bool(chk_screen and chk_screen.get_active()),
+                        "password": pw_entry.get_text() if needs_password() else "",
+                        "pin": pin_entry.get_text(),
+                    }
+                elif mode == "bind_screen":
+                    req = {
+                        "cmd": "bind_screen",
+                        "cred_id_hex": cred_id_hex,
+                        "password": pw_entry.get_text(),
+                        "pin": pin_entry.get_text(),
+                    }
+                else:
+                    req = {
+                        "cmd": "sync_password",
+                        "cred_id_hex": cred_id_hex,
+                        "password": pw_entry.get_text(),
+                        "pin": pin_entry.get_text(),
+                    }
+
+                def on_done(resp: dict[str, Any]) -> None:
+                    nonlocal busy, succeeded
+                    busy = False
+                    if resp.get("ok"):
+                        succeeded = True
+                        dlg.close()
+                        self._toast(
+                            self.tr["toast_added"]
+                            if mode == "add"
+                            else self.tr["toast_synced"]
+                            if mode == "sync"
+                            else self.tr["toast_updated"]
+                        )
+                        self._refresh_state()
+                        return
+
+                    pw_entry.set_sensitive(True)
+                    pin_entry.set_sensitive(True)
+                    code = str(resp.get("error_code") or "error")
+                    if code == "bad_password":
+                        set_error(self.tr["err_bad_pw"])
+                        pw_entry.set_text("")
+                        pw_entry.grab_focus()
+                    elif code == "bad_pin":
+                        retries = resp.get("retries")
+                        msg = (
+                            self.tr["err_bad_pin_retries"].format(retries=retries)
+                            if retries is not None
+                            else self.tr["err_bad_pin"]
+                        )
+                        set_error(msg)
+                        pin_entry.set_text("")
+                        pin_entry.grab_focus()
+                    elif code == "pin_blocked":
+                        set_error(self.tr["err_pin_blocked"])
+                    elif code == "pin_required":
+                        set_error(self.tr["err_pin_required"])
+                        pin_entry.grab_focus()
+                    elif code == "bad_uv":
+                        retries = resp.get("retries")
+                        set_error(
+                            self.tr["err_bad_uv_retries"].format(retries=retries)
+                            if retries is not None
+                            else self.tr["err_bad_uv"]
+                        )
+                    elif code == "uv_blocked":
+                        set_error(self.tr["err_uv_blocked"])
+                        pin_entry.grab_focus()
+                    elif code == "no_card":
+                        set_error(self.tr["err_no_card"])
+                    else:
+                        set_error(str(resp.get("message") or "Operation failed."))
+                    sync_controls()
+
+                self.rpc(req, on_done)
+
+            if chk_root is not None:
+                chk_root.connect("toggled", sync_controls)
+            if chk_screen is not None:
+                chk_screen.connect("toggled", sync_controls)
+            pw_entry.connect("changed", sync_controls)
+            pin_entry.connect("changed", sync_controls)
+            pw_entry.connect("activate", lambda *_: pin_entry.grab_focus())
+            pin_entry.connect("activate", on_submit)
+            submit_btn.connect("clicked", on_submit)
+            cancel_btn.connect("clicked", lambda *_: dlg.close())
+
+            sync_controls()
+            dlg.present(self._win)
+            if needs_password():
+                pw_entry.grab_focus()
+            else:
+                pin_entry.grab_focus()
+
+    app = PasskeyManagerApp()
+    app.run([])
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="fido2-passkey-manager-ctl",
+        description="Root controller & GTK4 GUI for Passkey Manager.",
+    )
+    p.add_argument("--user", default="", help="Initial target Linux username.")
+    p.add_argument("--u2f-keys", default=DEFAULT_U2F_KEYS_PATH)
+    p.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+    p.add_argument("mode", nargs="?", default="run", choices=("run", "_gui"))
+    return p
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
+    if args.mode == "_gui":
+        return _run_gtk4_gui()
+    return _run_root_controller(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

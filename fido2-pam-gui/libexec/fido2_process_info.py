@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -sP
 """Shared process, Polkit policy, desktop app, and localization helpers."""
 
 from __future__ import annotations
@@ -603,6 +603,8 @@ class DialogStrings:
     wait_card_label: str
     wait_card_hint: str
     card_removed: str
+    touch_label: str = "Touch your physical passkey"
+    touch_hint: str = "Touch the sensor or fingerprint reader on your physical passkey to authenticate."
 
     @classmethod
     def for_locale(cls, locale_str: str) -> "DialogStrings":
@@ -637,6 +639,8 @@ class DialogStrings:
                 wait_card_label="請插入實體通行密鑰",
                 wait_card_hint="偵測到讀卡機，插入實體通行密鑰後將自動切換至 PIN 碼輸入。",
                 card_removed="已移除實體通行密鑰，請重新插入或改用密碼。",
+                touch_label="請觸碰實體通行密鑰",
+                touch_hint="請觸碰通行密鑰上的感應區或指紋辨識器以完成驗證。",
             )
         if is_zh_hans:
             return cls(
@@ -652,6 +656,8 @@ class DialogStrings:
                 wait_card_label="请插入实体通行密钥",
                 wait_card_hint="检测到读卡器，插入实体通行密钥后将自动切换至 PIN 码输入。",
                 card_removed="已移除实体通行密钥，请重新插入或改用密码。",
+                touch_label="请触碰实体通行密钥",
+                touch_hint="请触碰通行密钥上的感应区或指纹识别器以完成验证。",
             )
         return cls(
             is_zh_hant=False,
@@ -666,6 +672,8 @@ class DialogStrings:
             wait_card_label="Insert your physical passkey",
             wait_card_hint="Smartcard reader detected. Insert your physical passkey to continue.",
             card_removed="Physical passkey removed. Reinsert or use password.",
+            touch_label="Touch your physical passkey",
+            touch_hint="Touch the sensor or fingerprint reader on your physical passkey to authenticate.",
         )
 
     def format_run_message(self, cmd_display: str, target_user: str, is_shell: bool = False) -> str:
@@ -1145,6 +1153,8 @@ def build_dialog_context(
         "error": error_msg,
         "wait_card_label": strings.wait_card_label,
         "wait_card_hint": strings.wait_card_hint,
+        "touch_label": strings.touch_label,
+        "touch_hint": strings.touch_hint,
         "card_removed": strings.card_removed,
         "initial_state": "pin",
     }

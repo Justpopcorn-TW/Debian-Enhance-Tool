@@ -1,5 +1,5 @@
-#!/usr/bin/python3 -sP
-"""Privileged helper spawned by pam_fido2_keyring.so to verify FIDO2 PIN and unwrap keyring secret."""
+#!/usr/bin/python3 -EsP
+"""Privileged helper spawned by pam_fido2_keyring.so to verify FIDO2 passkey and unwrap keyring secret."""
 
 from __future__ import annotations
 
@@ -10,15 +10,24 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 from fido2_keyring_lib import (  # noqa: E402
+    DEFAULT_HIDRAW_SYSFS,
     DEFAULT_STATE_DIR,
     LocalizedMessages,
     NotEnrolledError,
     NoSmartcardError,
     PinBlockedError,
     PinInvalidError,
+    PinRequiredError,
+    UvBlockedError,
+    UvInvalidError,
     detect_locale,
     verify_and_unwrap_for_user,
 )
+
+try:
+    from fido2.hid import ConnectionFailure as _HidConnectionFailure
+except Exception:  # pragma: no cover
+    _HidConnectionFailure = OSError  # type: ignore[misc,assignment]
 
 try:
     from smartcard.Exceptions import (
@@ -34,6 +43,8 @@ try:
 
     _CARD_REMOVED_EXCS: tuple[type[BaseException], ...] = (
         NoSmartcardError,
+        OSError,
+        _HidConnectionFailure,
         CardConnectionException,
         NoCardException,
         CardRequestTimeoutException,
@@ -44,13 +55,14 @@ try:
         SmartcardException,
     )
 except Exception:  # pragma: no cover
-    _CARD_REMOVED_EXCS = (NoSmartcardError,)
+    _CARD_REMOVED_EXCS = (NoSmartcardError, OSError, _HidConnectionFailure)
 
 EXIT_OK = 0
 EXIT_WRONG_PIN = 10
 EXIT_PIN_BLOCKED = 11
 EXIT_FALLBACK = 12
 EXIT_CARD_REMOVED = 13
+EXIT_NEED_PIN = 14
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -59,6 +71,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     verify_p = sub.add_parser("verify")
     verify_p.add_argument("--user", required=True)
     verify_p.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+    verify_p.add_argument("--hidraw-sysfs", default=DEFAULT_HIDRAW_SYSFS)
+    verify_p.add_argument("--non-interactive", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -71,10 +85,12 @@ def main(argv: list[str]) -> int:
     if args.cmd != "verify":
         return EXIT_FALLBACK
 
-    raw_pin = sys.stdin.buffer.read(512)
-    pin = raw_pin.decode("utf-8", errors="surrogateescape").rstrip("\r\n")
-    if not pin:
-        return EXIT_FALLBACK
+    pin: str | None = None
+    if not args.non_interactive:
+        raw_pin = sys.stdin.buffer.read(512)
+        pin = raw_pin.decode("utf-8", errors="surrogateescape").rstrip("\r\n")
+        if not pin:
+            return EXIT_FALLBACK
 
     msgs = LocalizedMessages.for_locale(detect_locale())
 
@@ -83,19 +99,29 @@ def main(argv: list[str]) -> int:
             username=args.user,
             pin=pin,
             state_dir=args.state_dir,
+            hidraw_sysfs=args.hidraw_sysfs,
+            non_interactive=bool(args.non_interactive),
         )
+    except NotEnrolledError:
+        return EXIT_FALLBACK
+    except (PinRequiredError, UvInvalidError, UvBlockedError):
+        return EXIT_NEED_PIN if args.non_interactive else EXIT_FALLBACK
     except PinInvalidError as exc:
+        if args.non_interactive:
+            return EXIT_NEED_PIN
         err_text = msgs.format_wrong_pin(exc.retries_remaining)
         sys.stdout.buffer.write(err_text.encode("utf-8"))
         sys.stdout.buffer.flush()
         return EXIT_WRONG_PIN
     except PinBlockedError:
+        if args.non_interactive:
+            return EXIT_NEED_PIN
         sys.stdout.buffer.write(msgs.pin_blocked.encode("utf-8"))
         sys.stdout.buffer.flush()
         return EXIT_PIN_BLOCKED
     except _CARD_REMOVED_EXCS:
         return EXIT_CARD_REMOVED
-    except (NotEnrolledError, Exception):
+    except Exception:
         return EXIT_FALLBACK
 
     if not passphrase_bytes or b"\x00" in passphrase_bytes:
