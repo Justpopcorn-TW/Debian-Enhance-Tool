@@ -10,6 +10,8 @@
 > - **Improved BlueZ reconnect handling**: Uses quiet persistent non-audio profiles (HID/HOGP/AVRCP) with in-flight tracking and busy-profile fallback instead of aborting via `Disconnect()`, while preserving cached device properties (`bluetooth/dbus.js`).
 > - **Active-state & teardown fixes**: Honors the `active` setting across lock/unlock/RSSI/reconnect timers and cleans up all signals/timeouts on disable (`smartlock.js`, `extension.js`).
 > - **Companion service unit files**: Includes systemd and D-Bus activation unit files for `bt-rssi` in [`system/`](system/) (`system/bt-rssi.service`, `system/org.gnome.BluetoothRSSI.service`).
+>
+> **Installing this modified copy:** Copy this directory to `~/.local/share/gnome-shell/extensions/bluetooth-smartlock@ba0f3.github.com`, run `glib-compile-schemas schemas/` inside it, and enable `bluetooth-smartlock@ba0f3.github.com` in GNOME Extensions.
 
 Dynamic lock for GNOME. Use your smart phone/watch/band to lock your desktop automatically when you step away.
 
@@ -40,7 +42,7 @@ Out of the box, the extension locks the session when the chosen device
 disconnects. For finer-grained, *distance-aware* locking (lock as the
 device leaves the room, not just when it disconnects) the extension
 relies on RSSI values reported by a small companion D-Bus service,
-[`bt-rssi`](services/README.md).
+[`bt-rssi`](https://github.com/ba0f3/gnome-bluetooth-smartlock/blob/main/services/README.md).
 
 Install the service on the host once, and proximity locking kicks in
 automatically — no extra configuration in the extension is required.
@@ -64,7 +66,7 @@ Requires:
 * git
 * make
 * (for proximity locking) the Rust toolchain — see
-  [`services/README.md`](services/README.md)
+  [`services/README.md`](https://github.com/ba0f3/gnome-bluetooth-smartlock/blob/main/services/README.md)
 
 ```sh
 git clone https://github.com/ba0f3/gnome-bluetooth-smartlock.git
@@ -85,7 +87,7 @@ Each GitHub release publishes four artifacts:
 - `bluetooth-smartlock@ba0f3.github.com.shell-extension.zip` — the
   GNOME Shell extension, installable with `gnome-extensions install`.
 - `bt-rssi-<version>.tar.gz` — the RSSI D-Bus service, installable
-  with `sudo ./install.sh` (see [`services/README.md`](services/README.md)).
+  with `sudo ./install.sh` (see [`services/README.md`](https://github.com/ba0f3/gnome-bluetooth-smartlock/blob/main/services/README.md)).
 - `bt-rssi-<version>_amd64.deb` — Debian / Ubuntu package, installable
   with `sudo apt install ./<file>.deb`.
 - `bt-rssi-<version>-1.<arch>.rpm` — Fedora / RHEL package,

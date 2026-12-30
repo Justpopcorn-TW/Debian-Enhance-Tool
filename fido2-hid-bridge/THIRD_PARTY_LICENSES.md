@@ -2,7 +2,7 @@
 
 ## `python-fido2` (`fido2/pcsc.py`)
 
-`PatchedCtapPcscDevice._call_cbor` in `fido2_hid_bridge/ctap_hid_device.py` adapts `CtapPcscDevice._call_cbor` from [Yubico/python-fido2](https://github.com/Yubico/python-fido2), licensed under the BSD-2-Clause license:
+`PatchedCtapPcscDevice` (`__init__`, `connect`, `_select`, `_chain_apdus`, and `_call_cbor`) in `fido2_hid_bridge/ctap_hid_device.py` adapts `CtapPcscDevice` from [Yubico/python-fido2](https://github.com/Yubico/python-fido2), licensed under the BSD-2-Clause license:
 
 ```text
 Copyright (c) 2019 Yubico AB

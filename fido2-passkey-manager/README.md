@@ -8,6 +8,19 @@ A simple, standalone GParted-style GTK4/Libadwaita desktop app to **see, add, de
 
 All three plugins remain 100% independent and do not depend on this app.
 
+## Prerequisites (Debian / Ubuntu)
+
+```bash
+sudo apt install -y \
+    python3-fido2 \
+    python3-pyscard \
+    python3-cryptography \
+    python3-gi \
+    gir1.2-gtk-4.0 \
+    gir1.2-adw-1 \
+    polkitd
+```
+
 ## Install
 
 ```bash
@@ -27,3 +40,7 @@ sudo bash ./uninstall.sh
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## License
+
+Licensed under the [Apache License 2.0](./LICENSE).

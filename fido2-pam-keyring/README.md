@@ -21,10 +21,12 @@ sudo apt install -y \
     libpcsclite-dev \
     pcscd \
     python3-fido2 \
+    python3-pyscard \
     python3-cryptography \
     python3-pam \
     python3-gi \
     gir1.2-gtk-4.0 \
+    gir1.2-adw-1 \
     libpam-gnome-keyring
 ```
 
@@ -40,9 +42,8 @@ sudo systemctl enable --now pcscd.socket
 
 ## 2. Build, Test & Install on a New System
 
-1. **Extract and run the test suite**:
+1. **Build and run the test suite**:
    ```bash
-   unzip fido2-pam-keyring.zip
    cd fido2-pam-keyring
    make clean all
    python3 -m unittest discover -s tests -v
@@ -87,3 +88,10 @@ sudo systemctl enable --now pcscd.socket
   # Or also delete /etc/fido2-keyring/*.json wrapped secrets:
   sudo bash ./uninstall.sh --purge-state
   ```
+
+---
+
+## License
+
+- Original code is licensed under the [Apache License 2.0](./LICENSE).
+- `PatchedCtapPcscDevice` in `libexec/fido2_keyring_lib.py` is adapted from `Yubico/python-fido2` under the BSD-2-Clause license — see [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md).
